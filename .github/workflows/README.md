@@ -42,6 +42,8 @@ mirror-pull policy. E2E jobs use Ubuntu 24.04 LTS by default, matching the local
 verified Kubernetes environment; `FLOWGENT_E2E_RUNNER` can select another runner.
 The disposable k3s cluster disables its default Traefik ingress; the application
 uses its isolated Envoy Gateway and does not need a second host-port ingress.
+The k3s version is pinned to `v1.35.0+k3s1`, matching AuthGuard CI and the
+locally verified default VM, to keep cluster APIs reproducible.
 SonarQube Compose startup first starts PostgreSQL, SonarQube
 and its credential initializer, generates a real API token, then starts MCP.
 The interpolation placeholder is never used to start the MCP service.
