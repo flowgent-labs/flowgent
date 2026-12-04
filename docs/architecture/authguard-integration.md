@@ -41,4 +41,31 @@ policies, and audit decisions are configured and operated in AuthGuard. The
 Flowgent Helm chart only controls whether the AuthGuard dependency is deployed
 and supplies the adapter resource mapping and SDK signing-key environment.
 
+The locked middleware dependency is `authguard-charts` 2.3.5 from
+`oci://ghcr.io/wl4g`. Metadata uses the v2 `bizApp`, `federation`, and typed
+`standalone` capabilities. User ceremonies establish an AS session; business
+tokens and the canonical browser cookie are issued only through native
+Authorization Code + S256 PKCE. The local E2E registers the `flowgent` public
+client at its localhost Gateway origin; production registration must use the
+real HTTPS issuer `https://flowgent.wl4g.com` and its exact callback URI.
+
+The React host loads the ESM remote `/auth/assets/authguard-remoteEntry.js` on
+that same Gateway origin. Both the business sidebar and profile dropdown enter
+`/access-management/*`; the host header remains mounted and the remote owns the
+management sidebar. The three independent profile imports synchronize all seven
+remote locales and light/dark/system preferences. Business copy currently has
+English/Chinese resources and falls back to English for the other locales.
+Return navigation restores the previous business URL, with `/dashboard` as the
+direct-link fallback. Remote failures preserve a return action. Management API
+requests use the Chart's `/auth/management/api/*` route and the remote's explicit
+credential contract; the host never copies the shared service token into a
+bundle or browser storage. The account-security page uses the user's session.
+
+
+The OCI chart manifest is
+`sha256:bda54ce70af4810228a84558416fb3c63a74f5782116d15378978a228adb93a0`;
+the vendored tgz SHA-256 is
+`f5c2d483e03fde537ba2ed58e631a237ddc7877fb5507016faa149ddde8ab8fb`, matching
+the upstream v2.3.5 GitHub Release asset.
+
 [中文](authguard-integration_ZH.md)

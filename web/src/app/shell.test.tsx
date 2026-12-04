@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { AppShell } from './shell'
+import { AuthGuardAccessPage } from './authguard-access'
 import { useAppStore } from './store'
 
 afterEach(() => {
@@ -17,7 +18,7 @@ afterEach(() => {
 })
 
 describe('AppShell account experience', () => {
-  it('renders AuthGuard application branding and opens security settings in place', async () => {
+  it('keeps the branded header and restores the workspace after Access Management', async () => {
     useAppStore.setState({
       authGuard: {
         principalId: 'P_admin',
@@ -30,7 +31,10 @@ describe('AppShell account experience', () => {
       {
         path: '/',
         element: <AppShell />,
-        children: [{ index: true, element: <div>console page</div> }],
+        children: [
+          { index: true, element: <div>console page</div> },
+          { path: 'access-management/*', element: <AuthGuardAccessPage /> },
+        ],
       },
     ])
     const user = userEvent.setup()
@@ -44,12 +48,13 @@ describe('AppShell account experience', () => {
       '/auth/assets/themes/custom/flowgent.svg',
     )
 
-    await user.click(screen.getByRole('menuitem', { name: 'Account security' }))
-    expect(screen.getByRole('dialog', { name: 'Account security' })).toBeVisible()
-    expect(screen.getByTestId('authguard-security-frame')).toHaveAttribute(
-      'src',
-      '/auth/account/security?embedded=1',
-    )
+    await user.click(await screen.findByRole('menuitem', { name: 'Access Management' }))
+    expect(await screen.findByRole('region', { name: 'Access Management' })).toBeVisible()
+    expect(screen.queryByRole('navigation', { name: 'Primary navigation' })).not.toBeInTheDocument()
+    expect(screen.getByTestId('account-menu-trigger')).toBeVisible()
+    expect(router.state.location.pathname).toBe('/access-management')
+    await user.click(screen.getByRole('button', { name: 'Back to workspace' }))
+    expect(await screen.findByText('console page')).toBeVisible()
     expect(router.state.location.pathname).toBe('/')
   })
 })

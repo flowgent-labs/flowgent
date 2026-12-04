@@ -509,7 +509,12 @@ class FlowgentKubernetesDeployment(BaseDeployer):
             self._run(
                 ("make", "-C", str(config.PROJECT_ROOT), target),
                 timeout_seconds=1200,
-                environment=image_environment,
+                environment={
+                    **image_environment,
+                    "DOCKER_DEFAULT_PLATFORM": E2EImagesDefinitions.platform(
+                        "flowgent" if target.endswith(":core") else "flowgent-web"
+                    ),
+                },
             )
         self._ensure_disk_headroom("after image build", prune_dangling_images=False)
 

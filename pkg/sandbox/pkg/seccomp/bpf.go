@@ -8,32 +8,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// x86_64 syscall numbers targeted by the filter.
+// Match the native Linux ABI of the compiled sandbox process.
 const (
-	sysSocket        = 41  // __NR_socket
-	sysConnect       = 42  // __NR_connect
-	sysSendto        = 44  // __NR_sendto
-	sysSendmsg       = 46  // __NR_sendmsg
-	sysSendmmsg      = 307 // __NR_sendmmsg
-	sysBpf           = 321 // __NR_bpf
-	sysInitModule    = 175 // __NR_init_module
-	sysKexecLoad     = 246 // __NR_kexec_load
-	sysPerfEventOpen = 298 // __NR_perf_event_open
+	sysSocket        = unix.SYS_SOCKET
+	sysConnect       = unix.SYS_CONNECT
+	sysSendto        = unix.SYS_SENDTO
+	sysSendmsg       = unix.SYS_SENDMSG
+	sysSendmmsg      = unix.SYS_SENDMMSG
+	sysBpf           = unix.SYS_BPF
+	sysInitModule    = unix.SYS_INIT_MODULE
+	sysKexecLoad     = unix.SYS_KEXEC_LOAD
+	sysPerfEventOpen = unix.SYS_PERF_EVENT_OPEN
 )
 
 // Build a seccomp-bpf filter program as a []unix.SockFilter.
 //
-// x86_64 syscall numbers filtered:
-//
-//	__NR_socket(41)   → block SOCK_RAW, allow others
-//	__NR_connect(42)  → mode "none": block; allowlist/denylist: USER_NOTIF
-//	__NR_sendto(44)   → mode "none": block; allowlist/denylist: allow
-//	__NR_sendmsg(46)  → mode "none": block; allowlist/denylist: allow
-//	__NR_sendmmsg(307)→ mode "none": block; allowlist/denylist: allow
-//	__NR_bpf(321)     → always block (privilege escalation)
-//	__NR_init_module(175)   → always block
-//	__NR_kexec_load(246)    → always block
-//	__NR_perf_event_open(298) → always block
+// Block raw sockets and privilege-escalation syscalls. Network connects are
+// mediated by USER_NOTIF in allowlist/denylist mode and denied otherwise.
 //
 // Returns SECCOMP_RET_ALLOW for everything else.
 func buildBPF(mode string) []unix.SockFilter {
@@ -119,15 +110,15 @@ func (b *builder) ja(n uint8) {
 func (b *builder) retAllow() { b.insns = append(b.insns, retAllow()) }
 func (b *builder) retKill()  { b.insns = append(b.insns, retErrno(uint16(syscall.EPERM))) }
 
-// ── seccomp_data offsets (x86_64) ─────────────────────────────
+// ── seccomp_data offsets (Linux 64-bit) ─────────────────────────────
 
 const (
 	offNr       = 0       // u32: syscall number
 	offArg0     = 16      // u64: first argument
 	offArg1     = 24      // u64: second argument
 	sockTypeArg = offArg1 // syscall socket's 2nd arg = socket type
-	nrSock      = 41      // __NR_socket
-	sysSockRaw  = 3       // SOCK_RAW
+	nrSock      = sysSocket
+	sysSockRaw  = 3 // SOCK_RAW
 )
 
 // ── individual BPF instruction constructors ───────────────────

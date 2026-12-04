@@ -5,7 +5,7 @@ import { useParams } from 'react-router-dom'
 import { useRepositories } from '../../app/providers'
 import { Button, ErrorState, LoadingState, PageHeader } from '../../shared/components/ui'
 import type { RuntimeConfigView } from '../../core/domain/types'
-import { useAppStore } from '../../app/store'
+import { useAppStore, type Locale } from '../../app/store'
 
 type RuntimeConfigScope = 'namespace' | 'graph'
 type RuntimeConfigSection = 'environment' | 'secrets'
@@ -322,11 +322,11 @@ interface RuntimeConfigContentProps {
   namespace: string
   graphId: string
   view: RuntimeConfigView
-  locale: 'en' | 'zh'
+  locale: Locale
   onSaved: (view: RuntimeConfigView) => void
 }
 
-function InheritanceNotice({ locale }: { locale: 'en' | 'zh' }) {
+function InheritanceNotice({ locale }: { locale: Locale }) {
   return (
     <section className="contract-warning contract-warning--info">
       <ShieldCheck size={17} />
@@ -348,7 +348,7 @@ function EffectiveConfiguration({
   view: RuntimeConfigView
   section: RuntimeConfigSection
   scope: RuntimeConfigScope
-  locale: 'en' | 'zh'
+  locale: Locale
 }) {
   const localKeys = useMemo(
     () =>

@@ -21,3 +21,6 @@ bin/*
 !bin/linux-amd64/
 bin/linux-amd64/*
 !bin/linux-amd64/flowgent-core
+!bin/linux-arm64/
+bin/linux-arm64/*
+!bin/linux-arm64/flowgent-core

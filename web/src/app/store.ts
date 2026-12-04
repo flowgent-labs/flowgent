@@ -3,7 +3,7 @@ import { persist } from 'zustand/middleware'
 import { defaultAuthGuardUiContext, type AuthGuardUiContext } from './authguard-context'
 
 export type Theme = 'light' | 'dark' | 'system'
-export type Locale = 'en' | 'zh'
+export type Locale = 'en' | 'zh' | 'zh-TW' | 'ja' | 'ko' | 'de' | 'fr'
 type NamespaceOrigin = 'build' | 'runtime' | 'user'
 
 interface AppState {

@@ -12,12 +12,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// seccompNotifSize is sizeof(struct seccomp_notif) on x86_64:
+// seccompNotifSize is sizeof(struct seccomp_notif) on Linux 64-bit architectures:
 //
 //	id(8) + pid(4) + flags(4) + seccomp_data(64) = 80 bytes
 const seccompNotifSize = 80
 
-// seccompNotifRespSize is sizeof(struct seccomp_notif_resp) on x86_64:
+// seccompNotifRespSize is sizeof(struct seccomp_notif_resp) on Linux 64-bit architectures:
 //
 //	id(8) + val(8) + error(4) + flags(4) = 24 bytes
 const seccompRespSize = 24

@@ -46,7 +46,7 @@ function PreferenceSync({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     void i18n.changeLanguage(locale)
-    document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en'
+    document.documentElement.lang = locale === 'zh' ? 'zh-CN' : locale
   }, [i18n, locale])
   useEffect(() => {
     const media = window.matchMedia('(prefers-color-scheme: dark)')

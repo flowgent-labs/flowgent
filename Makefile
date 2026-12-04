@@ -6,7 +6,9 @@ CORE_IMAGE ?= flowgent:latest
 CORE_LOCAL_IMAGE ?= localhost/flowgent:latest
 CORE_GO_IMAGE ?= registry.cn-shenzhen.aliyuncs.com/wl4g/golang:1.26-alpine
 CORE_RUNTIME_IMAGE ?= registry.cn-shenzhen.aliyuncs.com/wl4g/alpine:3.21
+CORE_APK_MIRROR ?= $(if $(filter true,$(IN_CN_GFW)),https://mirrors.aliyun.com/alpine,)
 CORE_BUILD_TARGET ?= runtime
+CORE_BUILD_ARCH ?= $(word 2,$(subst /, ,$(or $(DOCKER_DEFAULT_PLATFORM),linux/amd64)))
 WEB_IMAGE ?= flowgent-web:latest
 WEB_LOCAL_IMAGE ?= localhost/flowgent-web:latest
 WEB_BUILD_TARGET ?= runtime-dist
@@ -48,7 +50,7 @@ help:
 	@echo "    Namespace defaults to 'default' if omitted: make deploy:secret:default:llm:deepseek KEY=sk-xxx"
 	@echo ""
 	@echo "  Test:"
-	@echo "    make test-ut test-x402 fmt clean"
+	@echo "    make test-ut test-sandbox test-x402 fmt clean"
 	@echo "    make e2e-security-autonomy-fixer-with-helm   Build, deploy, and verify the real use case with Helm."
 	@echo "    make e2e-security-autonomy-fixer-with-docker Run the equivalent isolated Docker Compose E2E."
 
@@ -82,17 +84,17 @@ endif
 
 .PHONY: build-core-linux
 build-core-linux:
-	GOOS=linux GOARCH=amd64 $(MAKE) build-core BIN_DIR=bin/linux-amd64
+	GOOS=linux GOARCH=$(CORE_BUILD_ARCH) $(MAKE) build-core BIN_DIR=bin/linux-$(CORE_BUILD_ARCH)
 
 build-image-core:
 ifeq ($(IN_CN_GFW),true)
 ifdef HTTPS_PROXY
-	DOCKER_BUILDKIT=1 docker build --target="$(CORE_BUILD_TARGET)" --platform="$${DOCKER_DEFAULT_PLATFORM:-linux/amd64}" --build-arg="GO_IMAGE=$(CORE_GO_IMAGE)" --build-arg="RUNTIME_IMAGE=$(CORE_RUNTIME_IMAGE)" --network=host --build-arg="HTTPS_PROXY=$(HTTPS_PROXY)" --build-arg="HTTP_PROXY=$(HTTPS_PROXY)" --build-arg GOPROXY="" --build-arg GOFLAGS="$(GOFLAGS)" --build-arg GOMAXPROCS="$(GOMAXPROCS)" --build-arg BUILD_TAGS="$(TAGS_X402)" --build-arg BUILD_TS="$$(date -u +%Y%m%d%H%M%S)" -t $(CORE_IMAGE) -t $(CORE_LOCAL_IMAGE) -f deploy/docker/Dockerfile .
+	DOCKER_BUILDKIT=1 docker build --target="$(CORE_BUILD_TARGET)" --platform="$${DOCKER_DEFAULT_PLATFORM:-linux/amd64}" --build-arg="GO_IMAGE=$(CORE_GO_IMAGE)" --build-arg="RUNTIME_IMAGE=$(CORE_RUNTIME_IMAGE)" --build-arg="APK_MIRROR=$(CORE_APK_MIRROR)" --network=host --build-arg="HTTPS_PROXY=$(HTTPS_PROXY)" --build-arg="HTTP_PROXY=$(HTTPS_PROXY)" --build-arg GOPROXY="" --build-arg GOFLAGS="$(GOFLAGS)" --build-arg GOMAXPROCS="$(GOMAXPROCS)" --build-arg BUILD_TAGS="$(TAGS_X402)" --build-arg BUILD_TS="$$(date -u +%Y%m%d%H%M%S)" -t $(CORE_IMAGE) -t $(CORE_LOCAL_IMAGE) -f deploy/docker/Dockerfile .
 else
-	DOCKER_BUILDKIT=1 docker build --target="$(CORE_BUILD_TARGET)" --platform="$${DOCKER_DEFAULT_PLATFORM:-linux/amd64}" --build-arg="GO_IMAGE=$(CORE_GO_IMAGE)" --build-arg="RUNTIME_IMAGE=$(CORE_RUNTIME_IMAGE)" --build-arg GOPROXY="https://goproxy.cn,direct" --build-arg GOFLAGS="$(GOFLAGS)" --build-arg GOMAXPROCS="$(GOMAXPROCS)" --build-arg BUILD_TAGS="$(TAGS_X402)" --build-arg BUILD_TS="$$(date -u +%Y%m%d%H%M%S)" -t $(CORE_IMAGE) -t $(CORE_LOCAL_IMAGE) -f deploy/docker/Dockerfile .
+	DOCKER_BUILDKIT=1 docker build --target="$(CORE_BUILD_TARGET)" --platform="$${DOCKER_DEFAULT_PLATFORM:-linux/amd64}" --build-arg="GO_IMAGE=$(CORE_GO_IMAGE)" --build-arg="RUNTIME_IMAGE=$(CORE_RUNTIME_IMAGE)" --build-arg="APK_MIRROR=$(CORE_APK_MIRROR)" --build-arg GOPROXY="https://goproxy.cn,direct" --build-arg GOFLAGS="$(GOFLAGS)" --build-arg GOMAXPROCS="$(GOMAXPROCS)" --build-arg BUILD_TAGS="$(TAGS_X402)" --build-arg BUILD_TS="$$(date -u +%Y%m%d%H%M%S)" -t $(CORE_IMAGE) -t $(CORE_LOCAL_IMAGE) -f deploy/docker/Dockerfile .
 endif
 else
-	DOCKER_BUILDKIT=1 docker build --target="$(CORE_BUILD_TARGET)" --platform="$${DOCKER_DEFAULT_PLATFORM:-linux/amd64}" --build-arg="GO_IMAGE=$(CORE_GO_IMAGE)" --build-arg="RUNTIME_IMAGE=$(CORE_RUNTIME_IMAGE)" --build-arg GOFLAGS="$(GOFLAGS)" --build-arg GOMAXPROCS="$(GOMAXPROCS)" --build-arg BUILD_TAGS="$(TAGS_X402)" --build-arg BUILD_TS="$$(date -u +%Y%m%d%H%M%S)" -t $(CORE_IMAGE) -t $(CORE_LOCAL_IMAGE) -f deploy/docker/Dockerfile .
+	DOCKER_BUILDKIT=1 docker build --target="$(CORE_BUILD_TARGET)" --platform="$${DOCKER_DEFAULT_PLATFORM:-linux/amd64}" --build-arg="GO_IMAGE=$(CORE_GO_IMAGE)" --build-arg="RUNTIME_IMAGE=$(CORE_RUNTIME_IMAGE)" --build-arg="APK_MIRROR=$(CORE_APK_MIRROR)" --build-arg GOFLAGS="$(GOFLAGS)" --build-arg GOMAXPROCS="$(GOMAXPROCS)" --build-arg BUILD_TAGS="$(TAGS_X402)" --build-arg BUILD_TS="$$(date -u +%Y%m%d%H%M%S)" -t $(CORE_IMAGE) -t $(CORE_LOCAL_IMAGE) -f deploy/docker/Dockerfile .
 endif
 
 build-image-web:
@@ -147,7 +149,7 @@ test-ut:
 	cd pkg/notifier  && CGO_ENABLED=0 $(GOENV) $(GO) test -count=1 -timeout 120s ./...
 	cd pkg/api       && CGO_ENABLED=0 $(GOENV) $(GO) test -count=1 -timeout 120s ./...
 	$(MAKE) test-storage
-	cd pkg/sandbox   && CGO_ENABLED=0 $(GOENV) $(GO) test -count=1 -timeout 120s ./...
+	$(MAKE) test-sandbox
 	cd pkg/core      && CGO_ENABLED=0 $(GOENV) $(GO) test -count=1 -timeout 120s ./...
 	cd pkg/cmd       && CGO_ENABLED=0 $(GOENV) $(GO) test -count=1 -timeout 120s ./...
 
@@ -161,6 +163,10 @@ test-web:
 
 test-x402:
 	cd pkg/core   && CGO_ENABLED=0 $(GOENV) $(GO) test -count=1 -tags "$(TAGS_X402)" -timeout 120s ./pkg/client/...
+
+.PHONY: test-sandbox
+test-sandbox:
+	cd pkg/sandbox && CGO_ENABLED=0 $(GOENV) $(GO) test -count=1 -timeout 120s ./...
 
 test-authguard-adapter:
 	cd pkg/api && CGO_ENABLED=0 $(GOENV) $(GO) test -count=1 -timeout 120s ./pkg/authz
@@ -187,7 +193,7 @@ test-e2e-runner:
 	@_rendered="$$(mktemp)"; \
 	trap 'rm -f "$$_rendered"' EXIT; \
 	helm template flowgent deploy/helm/flowgent > "$$_rendered"; \
-	if grep -q '^# Source: flowgent/charts/authguard-middleware/' "$$_rendered" || \
+	if grep -q '^# Source: flowgent-charts/charts/authguard-middleware/' "$$_rendered" || \
 	   grep -q '^[[:space:]]*- name: AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY' "$$_rendered"; then \
 		echo "ERROR: authguard-middleware.enabled=false rendered AuthGuard runtime resources"; exit 1; \
 	fi
@@ -198,7 +204,7 @@ test-e2e-runner:
 	  --set authguard-middleware.enabled=true \
 	  --set authguard-middleware.envoy_gateway.ext_authz.authguardRoute.backend.name=e2e-flowgent-apiserver \
 	  --set authguard-middleware.adapter.existingSecret=e2e-flowgent-authguard-context > "$$_rendered"; \
-	grep -q '^# Source: flowgent/charts/authguard-middleware/' "$$_rendered"; \
+	grep -q '^# Source: flowgent-charts/charts/authguard-middleware/' "$$_rendered"; \
 	[ "$$(grep -c '^[[:space:]]*- name: AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY' "$$_rendered")" -eq 2 ]; \
 	grep -q 'api_server_url: "http://e2e-flowgent-apiserver:9990"' "$$_rendered"; \
 	grep -A1 '^[[:space:]]*- name: e2e-flowgent-apiserver$$' "$$_rendered" | grep -q 'port: 9999'
@@ -315,4 +321,4 @@ test-recovery-race:
 
 .PHONY: test-ci-comments
 test-ci-comments:
-	node --test .github/scripts/upsert-pr-status-comment.test.mjs
+	node --test .github/scripts/*.test.mjs

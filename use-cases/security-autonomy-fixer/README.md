@@ -60,8 +60,8 @@ namespace deletion, then applies bounded finalizer recovery only to owned E2E
 objects and verifies that no release, namespace, Pod, PV, or cluster-scoped
 E2E object remains.
 
-AuthGuard's `standalone.totp.enabled` flag enables the TOTP enrollment/verifier
-capability and publishes `standalone.totp=true` in application metadata, which
+AuthGuard's `authn.totp.enabled` flag enables the TOTP enrollment/verifier
+capability and publishes `standalone.password.totp.enabled=true` in application metadata, which
 makes Hosted Login render the code input. It does not by itself require TOTP for
 every password identity: server-side verification is required only after that
 identity has a non-revoked enrolled TOTP credential. This acceptance profile
@@ -79,14 +79,21 @@ isolated namespaces, and runtime Pods; Docker uses the
 Both expose Flowgent/Web, PostgreSQL, MQTT, Jaeger, LDAP, GitHub OAuth mock,
 AuthGuard AuthN/AuthZ/Web, Redis, and Envoy on isolated resources and ports.
 
+On macOS with an ARM64 engine, only the Flowgent backend and its build bases
+select native `linux/arm64` automatically. API, JM, TM and Sandbox share that
+one backend image; the sandbox's seccomp notification filter must use the native
+Linux syscall ABI. Web, AuthGuard and other middleware retain their declared
+platforms, including the existing native SonarQube/Solana exceptions. The same
+formal Dockerfile builds both backend variants; no second VM is needed.
+
 The financial-enterprise preset provides Global Platform Security
 Administrator, Security Automation Owner, Application Security Analyst,
 Independent Model Risk Approver (MFA-conditioned), and Regulatory Auditor
 roles. Regional LDAP groups receive tenant-scoped bindings with deny-by-default
-semantics and separation of duties. Only LDAP discovery and GitHub OAuth are
-enabled as identity features. A small isolated Redis cluster stores mandatory
-one-time OAuth challenges; OIDC, Keycloak, SCIM, and custom discovery stay
-disabled.
+semantics and separation of duties. LDAP discovery, GitHub federation, and the acceptance password account are
+enabled. Native OIDC issues business tokens; Redis stores one-time federation
+and authorization-code state. External OIDC providers, Keycloak, SCIM, and
+custom discovery stay disabled.
 
 ## Application Boundary
 

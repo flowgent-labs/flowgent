@@ -49,8 +49,8 @@ AuthGuard Application 默认直接使用该真实域名；仅在其他指定环�
 删除，仅在有界超时后对本 E2E 拥有的对象移除 finalizer，并最终确认 release、
 namespace、Pod、PV 和集群级 E2E 资源均已消失。
 
-AuthGuard 的 `standalone.totp.enabled` 会启用 TOTP 注册/校验能力，并在 Application
-metadata 中发布 `standalone.totp=true`，Hosted Login 据此显示验证码输入框；但该开关
+AuthGuard 的 `authn.totp.enabled` 会启用 TOTP 注册/校验能力，并在 Application
+metadata 中发布 `standalone.password.totp.enabled=true`，Hosted Login 据此显示验证码输入框；但该开关
 本身不会强制每个密码身份都输入 TOTP。只有某个身份已经注册且存在未撤销的 TOTP
 credential 时，服务端才会要求并校验验证码。本验收环境将其设为 `false`，因此保留账号
 明确采用纯密码登录。
@@ -78,8 +78,14 @@ Jaeger、LDAP、GitHub OAuth Mock、AuthGuard AuthN/AuthZ/Web、Redis 与 Envoy�
 LDAP 预置组分别为 `global-platform-security`、`security-automation-owners`、`emea-appsec`、
 `global-model-risk`、`global-regulatory-audit`。E2E GitHub 身份仅绑定全球平台安全
 管理员角色；区域 LDAP 组采用租户范围 URN，策略执行 deny-by-default 和职责分离。为保持按需
-配置，仅启用 LDAP 发现与 GitHub OAuth 两种身份特性；独立小型 Redis 仅保存 OAuth
-一次性 Challenge，OIDC、Keycloak、SCIM 与自定义发现连接器均关闭。
+配置，启用 LDAP 发现、GitHub 联邦及验收密码账户；原生 OIDC 统一签发业务 Token，
+独立 Redis 保存一次性联邦与授权码状态；外部 OIDC Provider、Keycloak、SCIM 与自定义
+发现连接器仍关闭。
+
+macOS 搭配 ARM64 引擎时，仅 Flowgent 后端及其构建基础镜像自动选择原生
+`linux/arm64`。API、JM、TM 与 Sandbox 共用该后端镜像，seccomp 通知过滤必须
+匹配原生 Linux syscall ABI。Web、AuthGuard 和其余中间件保留各自平台策略，
+包括已有的 SonarQube/Solana 原生例外；仍使用同一个正式 Dockerfile，不新建 VM。
 
 ## 应用边界
 

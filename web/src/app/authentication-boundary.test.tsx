@@ -37,7 +37,7 @@ describe('AuthenticationBoundary', () => {
                   },
                 })
               : JSON.stringify({
-                  application: {
+                  bizApp: {
                     displayName: 'Flowgent Security Autonomy Fixer',
                     logo: '/auth/assets/themes/custom/flowgent.svg',
                   },

@@ -1,7 +1,9 @@
 apiVersion: v2
-name: flowgent
+name: flowgent-charts
 description: Flowgent — Distributed AI Agent Orchestration Engine
 type: application
+annotations:
+  org.opencontainers.image.source: https://github.com/flowgent-labs/flowgent
 version: 0.1.0
 appVersion: "latest"
 keywords:
@@ -13,8 +15,8 @@ keywords:
 maintainers:
   - name: Flowgent Team
 dependencies:
-  - name: authguard
+  - name: authguard-charts
     alias: authguard-middleware
-    version: 1.0.1
-    repository: oci://ghcr.io/wl4g/charts
+    version: 2.3.5
+    repository: oci://ghcr.io/wl4g
     condition: authguard-middleware.enabled

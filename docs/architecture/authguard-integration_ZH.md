@@ -31,4 +31,26 @@ LDAP Discovery、GitHub Login、Hosted Login、Principal 生命周期、Role、P
 授权审计均在 AuthGuard 中配置和运维。Flowgent Helm Chart 只负责是否部署 AuthGuard
 依赖，并提供 Adapter Resource Mapping 与 SDK 验签密钥环境变量。
 
+当前锁定的中间件是 `oci://ghcr.io/wl4g` 下的 `authguard-charts` 2.3.5。
+元数据采用 v2 的 `bizApp`、`federation` 和结构化 `standalone` 能力字段。
+用户认证仪式只建立 AS Session；业务 Token 与浏览器 Cookie 统一通过原生
+Authorization Code + S256 PKCE 签发。本地 E2E 在 localhost Gateway 同源注册
+`flowgent` 公共客户端；生产环境必须使用实际 HTTPS Issuer
+`https://flowgent.wl4g.com` 与精确的回调 URI。
+
+React 宿主按需从同源 `/auth/assets/authguard-remoteEntry.js` 加载 ESM Remote。
+业务侧栏与账户菜单都进入 `/access-management/*`，保留宿主 Header，由 Remote
+拥有管理侧栏。三个独立菜单组件同步七种 Remote 语言及亮色、暗色、系统主题；
+业务文案目前提供中英文，其他语言回退到英文。返回操作恢复原业务 URL，直接深链
+默认返回 `/dashboard`；加载失败也保留返回入口。管理 API 使用 Chart 提供的
+`/auth/management/api/*` 路由和 Remote 的显式凭据契约，宿主不把共享服务 Token
+写进前端包或浏览器存储；账户安全页面使用当前用户 Session。
+
+
+OCI Chart Manifest 摘要为
+`sha256:bda54ce70af4810228a84558416fb3c63a74f5782116d15378978a228adb93a0`；
+入库 tgz 的 SHA-256 为
+`f5c2d483e03fde537ba2ed58e631a237ddc7877fb5507016faa149ddde8ab8fb`，与上游
+v2.3.5 GitHub Release 附件一致。
+
 [English](authguard-integration.md)

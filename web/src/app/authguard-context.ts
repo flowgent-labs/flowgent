@@ -20,7 +20,7 @@ interface BrowserSessionPayload {
 }
 
 interface AuthenticationMetadata {
-  application?: {
+  bizApp?: {
     displayName?: unknown
     logo?: unknown
   } | null
@@ -52,8 +52,8 @@ export function authGuardUiContext(
     principalId,
     displayName,
     applicationName:
-      text(metadata.application?.displayName) || defaultAuthGuardUiContext.applicationName,
-    logo: text(metadata.application?.logo),
+      text(metadata.bizApp?.displayName) || defaultAuthGuardUiContext.applicationName,
+    logo: text(metadata.bizApp?.logo),
   }
 }
 
