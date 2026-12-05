@@ -99,7 +99,8 @@
   min-height: 0;
   overflow-y: auto;
 }
-.global-nav a {
+.global-nav a,
+.global-nav > button {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -275,14 +276,7 @@
   margin: 0;
   padding: 26px clamp(20px, 3vw, 44px) 60px;
 }
-.authguard-security-frame {
-  display: block;
-  width: 100%;
-  height: min(650px, calc(100vh - 190px));
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--bg-elevated);
-}
+
 .page-stack {
   display: flex;
   flex-direction: column;
@@ -339,7 +333,8 @@
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .global-nav a {
+  .global-nav a,
+  .global-nav > button {
     padding: 10px;
   }
   .mobile-menu {
@@ -377,4 +372,22 @@
     right: 10px;
     width: calc(100vw - 20px);
   }
+}
+
+.app-shell--access {
+  grid-template-columns: minmax(0, 1fr);
+}
+.page--access {
+  padding: 0;
+  min-height: calc(100vh - 64px);
+}
+.authguard-load-error {
+  padding: 20px;
+  color: var(--muted);
+}
+.global-nav > button {
+  background: transparent;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
 }

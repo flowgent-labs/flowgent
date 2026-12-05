@@ -139,6 +139,9 @@ class FlowgentDockerDeployment(BaseDeployer):
                     **E2EImagesDefinitions.build_environment(
                         container=target != "build:core"
                     ),
+                    "DOCKER_DEFAULT_PLATFORM": E2EImagesDefinitions.platform(
+                        "flowgent" if target.endswith(":core") else "flowgent-web"
+                    ),
                 },
                 timeout_seconds=1200,
             )
@@ -237,62 +240,9 @@ class FlowgentDockerDeployment(BaseDeployer):
         self._wait_http(config.LOCAL_AUTHZ_MGMT_PORT, "/readyz")
         token, principal_id = self._social_login()
         api_token = self.environment["AUTHGUARD_API_TOKEN"]
-        materializations = (
-            ("global-platform-security", "principal-global-platform-security"),
-            ("security-automation-owners", "principal-security-automation-owners"),
-            ("emea-appsec", "principal-emea-appsec"),
-            ("global-model-risk", "principal-global-model-risk"),
-            ("global-regulatory-audit", "principal-global-regulatory-audit"),
+        authguard.AuthGuardRuntime._install_policy(
+            config.LOCAL_AUTHZ_API_PORT, api_token, principal_id
         )
-        for text_value, materialized_id in materializations:
-            status, _, body = authguard.AuthGuardRuntime._api(
-                config.LOCAL_AUTHZ_API_PORT,
-                "/api/v1/principal-discovery/search",
-                api_token,
-                "POST",
-                {
-                    "text": text_value,
-                    "kinds": ["GROUP"],
-                    "provider_ids": ["e2e-flowgent-corporate-ldap"],
-                    "per_provider_limit": 20,
-                    "cursors": {},
-                },
-            )
-            candidates = body.get("principals", [])
-            if status != 200 or len(candidates) != 1:
-                raise RuntimeError(
-                    f"Docker LDAP discovery failed for {text_value}: HTTP {status}"
-                )
-            status, _, _ = authguard.AuthGuardRuntime._api(
-                config.LOCAL_AUTHZ_API_PORT,
-                "/api/v1/principal-discovery/materialize",
-                api_token,
-                "POST",
-                {
-                    "principal_id": materialized_id,
-                    "reference": candidates[0]["reference"],
-                },
-            )
-            if status not in (200, 201, 409):
-                raise RuntimeError(f"Docker LDAP materialization failed: HTTP {status}")
-        status, _, current = authguard.AuthGuardRuntime._api(
-            config.LOCAL_AUTHZ_API_PORT, "/api/v1/policy", api_token
-        )
-        if status != 200:
-            raise RuntimeError(f"Docker AuthGuard policy read failed: HTTP {status}")
-        revision = int(current.get("revision", 1))
-        status, _, persisted = authguard.AuthGuardRuntime._api(
-            config.LOCAL_AUTHZ_API_PORT,
-            "/api/v1/policy",
-            api_token,
-            "PUT",
-            authguard.AuthGuardRuntime._policy(revision, principal_id),
-            {"If-Match": str(revision)},
-        )
-        if status not in (200, 409):
-            raise RuntimeError(f"Docker AuthGuard policy update failed: HTTP {status}")
-        if status == 200 and int(persisted.get("revision", 0)) <= revision:
-            raise RuntimeError("Docker AuthGuard policy revision did not advance")
         self._verify_gateway(token, resource_scope=resource_scope)
 
     def _verify_gateway(self, token: str, *, resource_scope: bool) -> None:
@@ -321,7 +271,10 @@ class FlowgentDockerDeployment(BaseDeployer):
             raise RuntimeError(f"Docker gateway authorization failed: HTTP {status}")
         if resource_scope:
             items = graphs if isinstance(graphs, list) else graphs.get("items", [])
-            if any(item.get("agent_graph_id") == "security-autonomy-fixer" for item in items):
+            if any(
+                item.get("agent_graph_id") == "security-autonomy-fixer"
+                for item in items
+            ):
                 raise RuntimeError("Docker row-level AuthGuard DENY was not applied")
             status, _, _ = authguard.AuthGuardRuntime._api(
                 gateway,
@@ -342,50 +295,9 @@ class FlowgentDockerDeployment(BaseDeployer):
             )
 
     def _social_login(self) -> tuple[str, str]:
-        no_redirect = request.build_opener(
-            type(
-                "NoRedirect",
-                (request.HTTPRedirectHandler,),
-                {"redirect_request": lambda *_: None},
-            )()
+        return authguard.AuthGuardRuntime._browser_login(
+            config.LOCAL_AUTHN_PORT, mock_port=DOCKER_MOCK_GITHUB_PORT
         )
-
-        def redirect_location(url: str, host: str | None = None) -> str:
-            try:
-                no_redirect.open(
-                    request.Request(url, headers={"Host": host} if host else {}),
-                    timeout=15,
-                )
-            except error.HTTPError as response:
-                if response.code in (302, 303, 307, 308):
-                    return response.headers["Location"]
-                raise
-            raise RuntimeError(f"expected OAuth redirect from {url}")
-
-        first = redirect_location(
-            f"http://127.0.0.1:{config.LOCAL_AUTHN_PORT}/auth/oauth2/github/authorize"
-            f"?return_uri=%2Fapi%2Fv1%2F{config.NAMESPACE_ID}%2Fflows",
-            authguard.APPLICATION_HOST,
-        )
-        provider = parse.urlsplit(first)
-        callback = parse.urlsplit(
-            redirect_location(
-                f"http://127.0.0.1:{DOCKER_MOCK_GITHUB_PORT}{provider.path}?{provider.query}"
-            )
-        )
-        with request.urlopen(
-            request.Request(
-                f"http://127.0.0.1:{config.LOCAL_AUTHN_PORT}{callback.path}?{callback.query}",
-                headers={"Host": authguard.APPLICATION_HOST},
-            ),
-            timeout=20,
-        ) as response:
-            login = json.loads(response.read())
-        token = login.get("accessToken", "")
-        principal_id = login.get("principal", {}).get("principalId", "")
-        if not token or not principal_id:
-            raise RuntimeError("Docker GitHub AuthN returned no canonical session")
-        return token, principal_id
 
     def _write_runtime_files(self) -> None:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -399,6 +311,21 @@ class FlowgentDockerDeployment(BaseDeployer):
                 self.environment["AUTHGUARD_LDAP_BIND_PASSWORD"]
             ),
             encoding="utf-8",
+        )
+        envoy_document = yaml.safe_load(
+            (config.CONFIG_DIR / "envoy/envoy.yaml").read_text()
+        )
+        filters = envoy_document["static_resources"]["listeners"][0]["filter_chains"][
+            0
+        ]["filters"][0]["typed_config"]["http_filters"]
+        jwt = next(
+            item["typed_config"]
+            for item in filters
+            if item["name"] == "envoy.filters.http.jwt_authn"
+        )
+        jwt["providers"]["authguard"]["issuer"] = authguard.AUTHN_ISSUER
+        (STATE_DIR / "envoy.yaml").write_text(
+            yaml.safe_dump(envoy_document, sort_keys=False), encoding="utf-8"
         )
         authguard_document = yaml.safe_load(
             authguard.AuthGuardRuntime.runtime_config(
@@ -504,15 +431,22 @@ class FlowgentDockerDeployment(BaseDeployer):
         compose_environment = dict(os.environ)
         # An unset hosted-runner proxy means direct access; loopback proxies
         # configured on a developer host must be reachable from the containers.
-        proxy = os.getenv("HTTPS_PROXY", "http://127.0.0.1:8800" if E2EImagesDefinitions.in_gfw() else "")
+        proxy = os.getenv(
+            "HTTPS_PROXY",
+            "http://127.0.0.1:8800" if E2EImagesDefinitions.in_gfw() else "",
+        )
         container_proxy = proxy
         parsed_proxy = parse.urlsplit(proxy)
         if parsed_proxy.hostname in {"localhost", "127.0.0.1", "::1"}:
-            authority = "host.docker.internal" + (f":{parsed_proxy.port}" if parsed_proxy.port else "")
+            authority = "host.docker.internal" + (
+                f":{parsed_proxy.port}" if parsed_proxy.port else ""
+            )
             credentials, separator, _ = parsed_proxy.netloc.rpartition("@")
-            container_proxy = parse.urlunsplit(parsed_proxy._replace(
-                netloc=(credentials + separator if separator else "") + authority,
-            ))
+            container_proxy = parse.urlunsplit(
+                parsed_proxy._replace(
+                    netloc=(credentials + separator if separator else "") + authority,
+                )
+            )
         compose_environment.setdefault(
             "FLOWGENT_E2E_CONTAINER_HTTPS_PROXY",
             container_proxy,

@@ -12,10 +12,10 @@ const buildResult = process.env.FLOWGENT_BUILD_RESULT;
 const e2eKubernetesResult = process.env.FLOWGENT_E2E_KUBERNETES_RESULT;
 const e2eDockerResult = process.env.FLOWGENT_E2E_DOCKER_RESULT;
 const releaseResult = process.env.FLOWGENT_RELEASE_RESULT;
+const cleanupResult = process.env.FLOWGENT_CLEANUP_RESULT;
 const prepareResult = process.env.FLOWGENT_PREPARE_RESULT;
 const releaseVersion = process.env.FLOWGENT_RELEASE_VERSION;
 const releaseTag = process.env.FLOWGENT_RELEASE_TAG;
-const shouldRelease = process.env.FLOWGENT_SHOULD_RELEASE;
 
 if (!repository || !pullRequest || !token || !kind || !phase || !runUrl) {
   throw new Error("Missing Flowgent PR status comment context.");
@@ -73,7 +73,7 @@ const renderCi = () => {
       `- Web: \`ghcr.io/flowgent-labs/flowgent-web:${dirtyTag}\``,
     );
     if (dirtyChartVersion) {
-      details.push(`- Helm chart: [\`flowgent-${dirtyChartVersion}.tgz\`](${artifactUrl})`);
+      details.push(`- Helm chart: \`oci://ghcr.io/flowgent-labs/flowgent-charts --version ${dirtyChartVersion}\` ([tgz](${artifactUrl}))`);
     }
   }
 
@@ -107,15 +107,11 @@ const renderCi = () => {
 const renderRelease = () => {
   const details = [marker, "## Flowgent Release", "", `- Run: [Actions log](${runUrl})`];
   if (phase === "started") {
-    details.push("- Status: ⏳ Release started; evaluating the merged PR title and preparing immutable artifacts.");
+    details.push("- Status: ⏳ Release started; verifying the latest PR CI and promoting its tested artifacts.");
     return details.join("\n");
   }
   if (prepareResult && prepareResult !== "success") {
     details.push("", `**Release preparation failed.** Review the [Actions log](${runUrl}).`);
-    return details.join("\n");
-  }
-  if (shouldRelease !== "true") {
-    details.push("- Status: ⏭️ No release. Only merged PR titles beginning with `refactor:`, `feat:`, or `fix:` publish artifacts.");
     return details.join("\n");
   }
   details.push(`- Version: \`${releaseVersion}\` (${releaseTag})`);
@@ -126,10 +122,14 @@ const renderRelease = () => {
       "",
       `- Runtime: \`ghcr.io/flowgent-labs/flowgent:${releaseVersion}\``,
       `- Web: \`ghcr.io/flowgent-labs/flowgent-web:${releaseVersion}\``,
-      `- Helm chart: \`oci://ghcr.io/flowgent-labs/charts/flowgent --version ${releaseVersion}\``,
+      `- Helm chart: \`oci://ghcr.io/flowgent-labs/flowgent-charts --version ${releaseVersion}\``,
       `- Release: [${releaseTag}](https://github.com/${repository}/releases/tag/${releaseTag})`,
       "",
-      "**Release completed successfully.**",
+      `- Dirty artifact cleanup: ${resultIcon(cleanupResult)} ${displayResult(cleanupResult)}`,
+      "",
+      cleanupResult === "success"
+        ? "**Release completed successfully; this PR's dirty images and charts were deleted.**"
+        : "**Artifacts published, but dirty artifact cleanup failed.** Review the Actions log and rerun the cleanup job.",
     );
   } else {
     details.push("", `**Release failed.** Review the [Actions log](${runUrl}).`);

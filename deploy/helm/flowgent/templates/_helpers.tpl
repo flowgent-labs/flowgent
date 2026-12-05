@@ -3,11 +3,10 @@ Flowgent Helm Chart — Shared Helpers
 */}}
 
 {{- define "flowgent.name" -}}
-{{- .Chart.Name | trunc 63 | trimSuffix "-" }}
+{{- "flowgent" }}
 {{- end }}
 
 {{- define "flowgent.fullname" -}}
-{{- $name := .Chart.Name }}
 {{- .Release.Name | trunc 63 | trimSuffix "-" }}
 {{- end }}
 

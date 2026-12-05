@@ -12,7 +12,7 @@ concurrency:
 jobs:
   build-and-test:
     name: Build and test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 75
     permissions:
       contents: read
@@ -22,6 +22,8 @@ jobs:
     outputs:
       dirty_tag: ${{ steps.dirty-tag.outputs.value }}
       dirty_chart_version: ${{ steps.dirty-tag.outputs.chart_version }}
+      runtime_digest: ${{ steps.runtime.outputs.digest }}
+      web_digest: ${{ steps.web.outputs.digest }}
     steps:
       - name: Reclaim ephemeral runner disk
         uses: jlumbroso/free-disk-space@v1.3.1
@@ -53,12 +55,13 @@ jobs:
         id: dirty-tag
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           short_sha="${HEAD_SHA:0:8}"
           base_chart_version=$(awk '/^version:/ { print $2; exit }' deploy/helm/flowgent/Chart.yaml)
           test -n "${base_chart_version}"
-          echo "value=dirty-${short_sha}" >> "$GITHUB_OUTPUT"
-          echo "chart_version=${base_chart_version}-dirty.${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "value=dirty-pr${PR_NUMBER}-${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "chart_version=${base_chart_version}-dirty.pr${PR_NUMBER}.g${short_sha}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v3
 
@@ -67,34 +70,44 @@ jobs:
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ github.token }}
 
       - name: Build and push dirty runtime image
+        id: runtime
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/docker/Dockerfile
-          push: true
-          build-args: BUILD_TAGS=x402
+          platforms: linux/amd64
+          build-args: |
+            BUILD_TAGS=x402
+            GO_IMAGE=docker.io/library/golang:1.26-alpine
+            RUNTIME_IMAGE=docker.io/library/alpine:3.21
           labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.event.pull_request.head.sha }}
             org.opencontainers.image.version=${{ steps.dirty-tag.outputs.value }}
-          tags: ghcr.io/flowgent-labs/flowgent:${{ steps.dirty-tag.outputs.value }}
-          cache-from: type=gha,scope=flowgent-runtime
-          cache-to: type=gha,mode=max,scope=flowgent-runtime,ignore-error=true
+          outputs: type=image,name=ghcr.io/flowgent-labs/flowgent,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          cache-from: type=gha,scope=flowgent-runtime-amd64
+          cache-to: type=gha,mode=max,scope=flowgent-runtime-amd64,ignore-error=true
 
       - name: Build and push dirty web image
+        id: web
         uses: docker/build-push-action@v6
         with:
           context: web
           file: deploy/docker/Dockerfile.web
-          push: true
+          platforms: linux/amd64
+          build-args: |
+            NODE_IMAGE=docker.io/library/node:22-alpine
+            NGINX_IMAGE=docker.io/library/nginx:1.27-alpine
           labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.event.pull_request.head.sha }}
             org.opencontainers.image.version=${{ steps.dirty-tag.outputs.value }}
-          tags: ghcr.io/flowgent-labs/flowgent-web:${{ steps.dirty-tag.outputs.value }}
-          cache-from: type=gha,scope=flowgent-web
-          cache-to: type=gha,mode=max,scope=flowgent-web,ignore-error=true
+          outputs: type=image,name=ghcr.io/flowgent-labs/flowgent-web,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          cache-from: type=gha,scope=flowgent-web-amd64
+          cache-to: type=gha,mode=max,scope=flowgent-web-amd64,ignore-error=true
 
       - name: Drop package credentials before tests
         run: docker logout ghcr.io
@@ -136,6 +149,7 @@ jobs:
         env:
           CHART_VERSION: ${{ steps.dirty-tag.outputs.chart_version }}
           DIRTY_TAG: ${{ steps.dirty-tag.outputs.value }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p dist
           helm dependency list deploy/helm/flowgent
@@ -144,21 +158,125 @@ jobs:
             --destination dist \
             --version "${CHART_VERSION}" \
             --app-version "${DIRTY_TAG}"
-          helm show chart "dist/flowgent-${CHART_VERSION}.tgz" >/dev/null
+          helm show chart "dist/flowgent-charts-${CHART_VERSION}.tgz" >/dev/null
+          helm lint "dist/flowgent-charts-${CHART_VERSION}.tgz"
+          helm template flowgent "dist/flowgent-charts-${CHART_VERSION}.tgz" >/dev/null
+          echo "${GH_TOKEN}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push "dist/flowgent-charts-${CHART_VERSION}.tgz" oci://ghcr.io/flowgent-labs
+          helm registry logout ghcr.io
 
       - name: Upload dirty Helm chart
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: flowgent-chart-${{ steps.dirty-tag.outputs.value }}
-          path: dist/flowgent-${{ steps.dirty-tag.outputs.chart_version }}.tgz
+          path: dist/flowgent-charts-${{ steps.dirty-tag.outputs.chart_version }}.tgz
           if-no-files-found: error
           retention-days: 14
 
+  build-arm64:
+    name: Build and test arm64 images
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      runtime_digest: ${{ steps.runtime.outputs.digest }}
+      web_digest: ${{ steps.web.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: |
+            go.work.sum
+            pkg/*/go.sum
+      - name: Verify native arm64 sandbox isolation
+        run: make test-sandbox
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push arm64 runtime digest
+        id: runtime
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          platforms: linux/arm64
+          build-args: |
+            BUILD_TAGS=x402
+            GO_IMAGE=docker.io/library/golang:1.26-alpine
+            RUNTIME_IMAGE=docker.io/library/alpine:3.21
+          labels: |
+            org.opencontainers.image.revision=${{ github.event.pull_request.head.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          outputs: type=image,name=ghcr.io/flowgent-labs/flowgent,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          cache-from: type=gha,scope=flowgent-runtime-arm64
+          cache-to: type=gha,mode=max,scope=flowgent-runtime-arm64,ignore-error=true
+      - name: Build and push arm64 web digest
+        id: web
+        uses: docker/build-push-action@v6
+        with:
+          context: web
+          file: deploy/docker/Dockerfile.web
+          platforms: linux/arm64
+          build-args: |
+            NODE_IMAGE=docker.io/library/node:22-alpine
+            NGINX_IMAGE=docker.io/library/nginx:1.27-alpine
+          labels: |
+            org.opencontainers.image.revision=${{ github.event.pull_request.head.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          outputs: type=image,name=ghcr.io/flowgent-labs/flowgent-web,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          cache-from: type=gha,scope=flowgent-web-arm64
+          cache-to: type=gha,mode=max,scope=flowgent-web-arm64,ignore-error=true
+
+  publish-dirty:
+    name: Publish dirty artifacts
+    needs: [build-and-test, build-arm64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      dirty_tag: ${{ needs.build-and-test.outputs.dirty_tag }}
+      dirty_chart_version: ${{ needs.build-and-test.outputs.dirty_chart_version }}
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish both multi-architecture dirty indexes
+        env:
+          DIRTY_TAG: ${{ needs.build-and-test.outputs.dirty_tag }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUNTIME_AMD64: ${{ needs.build-and-test.outputs.runtime_digest }}
+          RUNTIME_ARM64: ${{ needs.build-arm64.outputs.runtime_digest }}
+          WEB_AMD64: ${{ needs.build-and-test.outputs.web_digest }}
+          WEB_ARM64: ${{ needs.build-arm64.outputs.web_digest }}
+        run: |
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.revision=${HEAD_SHA}" \
+            --annotation "index:org.opencontainers.image.version=${DIRTY_TAG}" \
+            --tag "ghcr.io/flowgent-labs/flowgent:${DIRTY_TAG}" \
+            "ghcr.io/flowgent-labs/flowgent@${RUNTIME_AMD64}" "ghcr.io/flowgent-labs/flowgent@${RUNTIME_ARM64}"
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.revision=${HEAD_SHA}" \
+            --annotation "index:org.opencontainers.image.version=${DIRTY_TAG}" \
+            --tag "ghcr.io/flowgent-labs/flowgent-web:${DIRTY_TAG}" \
+            "ghcr.io/flowgent-labs/flowgent-web@${WEB_AMD64}" "ghcr.io/flowgent-labs/flowgent-web@${WEB_ARM64}"
+
   comment-build:
     name: Report build result
-    needs: build-and-test
-    if: always()
+    needs: [build-and-test, publish-dirty]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -175,20 +293,21 @@ jobs:
           FLOWGENT_COMMENT_KIND: ci
           FLOWGENT_COMMENT_PHASE: build
           FLOWGENT_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          FLOWGENT_BUILD_RESULT: ${{ needs.build-and-test.result }}
-          FLOWGENT_DIRTY_TAG: ${{ needs.build-and-test.outputs.dirty_tag }}
-          FLOWGENT_DIRTY_CHART_VERSION: ${{ needs.build-and-test.outputs.dirty_chart_version }}
+          FLOWGENT_BUILD_RESULT: ${{ needs.build-and-test.result == 'success' && needs.publish-dirty.result == 'success' && 'success' || 'failure' }}
+          FLOWGENT_DIRTY_TAG: ${{ needs.publish-dirty.outputs.dirty_tag }}
+          FLOWGENT_DIRTY_CHART_VERSION: ${{ needs.publish-dirty.outputs.dirty_chart_version }}
         run: |
           node .github/scripts/upsert-pr-status-comment.mjs || \
             echo "::warning title=Flowgent PR CI comment::Could not publish the CI status comment."
 
   e2e-kubernetes:
     name: Full security-autonomy Kubernetes E2E
-    needs: build-and-test
+    needs: publish-dirty
     # Both backends write to the same external test PR. Keep those writes
     # isolated while allowing a dedicated, larger runner for either backend.
     concurrency:
       group: security-autonomy-rengine-pr-4
+      queue: max
       cancel-in-progress: false
     runs-on: ${{ vars.FLOWGENT_E2E_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 120
@@ -200,6 +319,7 @@ jobs:
     env:
       IN_GFW: "false"
       IN_CN_GFW: "false"
+      FLOWGENT_FLOW_TIMEOUT_S: "1800"
       KUBECONFIG: /etc/rancher/k3s/k3s.yaml
       FLOWGENT_PG_USER: test
       FLOWGENT_PG_PASSWORD: test
@@ -241,6 +361,8 @@ jobs:
           version: v3.17.0
 
       - name: Install k3s
+        env:
+          INSTALL_K3S_VERSION: v1.35.0+k3s1
         run: |
           curl -sfL https://get.k3s.io | sh -s - --write-kubeconfig-mode 644 --disable traefik
           kubectl wait --for=condition=Ready node --all --timeout=180s
@@ -252,24 +374,15 @@ jobs:
 
       - name: Pull dirty images for k3s import
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DIRTY_TAG: ${{ needs.build-and-test.outputs.dirty_tag }}
+          GH_TOKEN: ${{ github.token }}
+          DIRTY_TAG: ${{ needs.publish-dirty.outputs.dirty_tag }}
         run: |
-          echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker pull "ghcr.io/flowgent-labs/flowgent:${DIRTY_TAG}"
           docker pull "ghcr.io/flowgent-labs/flowgent-web:${DIRTY_TAG}"
           docker tag "ghcr.io/flowgent-labs/flowgent:${DIRTY_TAG}" localhost/flowgent:latest
           docker tag "ghcr.io/flowgent-labs/flowgent-web:${DIRTY_TAG}" localhost/flowgent-web:latest
           docker logout ghcr.io
-
-      - name: Build pinned AuthGuard Web dependency
-        # The upstream 1.0.1 web package is private; its release source is public.
-        run: |
-          docker build --platform linux/amd64 \
-            --build-arg NODE_IMAGE=docker.io/library/node:22-alpine \
-            --build-arg WEB_IMAGE=docker.io/nginxinc/nginx-unprivileged:1.27-alpine \
-            --tag ghcr.io/wl4g/authguard-web:1.0.1 \
-            https://github.com/wl4g/authguard.git#afafb6c801c0e1661a1753f4872a11d7b70d5ad5:web
 
       - name: Build console binary
         run: make build:core
@@ -279,7 +392,7 @@ jobs:
 
       - name: Capture Kubernetes E2E summary
         id: summary
-        if: always()
+        if: ${{ !cancelled() }}
         run: |
           summary=use-cases/security-autonomy-fixer/reports/00_summary.md
           if [[ -s "${summary}" ]]; then
@@ -287,21 +400,22 @@ jobs:
           fi
 
       - name: Upload Kubernetes E2E evidence
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: security-autonomy-fixer-kubernetes-${{ needs.build-and-test.outputs.dirty_tag }}
+          name: security-autonomy-fixer-kubernetes-${{ needs.publish-dirty.outputs.dirty_tag }}
           path: use-cases/security-autonomy-fixer/reports/
           if-no-files-found: warn
           retention-days: 14
 
   e2e-docker:
     name: Full security-autonomy Docker Compose E2E
-    needs: build-and-test
+    needs: publish-dirty
     # Use the same external-PR lock as Kubernetes; each backend still gets
     # a clean VM for its databases, browsers, and image caches.
     concurrency:
       group: security-autonomy-rengine-pr-4
+      queue: max
       cancel-in-progress: false
     runs-on: ${{ vars.FLOWGENT_E2E_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 120
@@ -313,6 +427,7 @@ jobs:
     env:
       IN_GFW: "false"
       IN_CN_GFW: "false"
+      FLOWGENT_FLOW_TIMEOUT_S: "1800"
       FLOWGENT_PG_USER: test
       FLOWGENT_PG_PASSWORD: test
       FLOWGENT_PG_DATABASE: flowgent
@@ -362,24 +477,15 @@ jobs:
 
       - name: Pull dirty images for Docker Compose
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DIRTY_TAG: ${{ needs.build-and-test.outputs.dirty_tag }}
+          GH_TOKEN: ${{ github.token }}
+          DIRTY_TAG: ${{ needs.publish-dirty.outputs.dirty_tag }}
         run: |
-          echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker pull "ghcr.io/flowgent-labs/flowgent:${DIRTY_TAG}"
           docker pull "ghcr.io/flowgent-labs/flowgent-web:${DIRTY_TAG}"
           docker tag "ghcr.io/flowgent-labs/flowgent:${DIRTY_TAG}" localhost/flowgent:latest
           docker tag "ghcr.io/flowgent-labs/flowgent-web:${DIRTY_TAG}" localhost/flowgent-web:latest
           docker logout ghcr.io
-
-      - name: Build pinned AuthGuard Web dependency
-        # Build the same release consumed by the formal AuthGuard chart.
-        run: |
-          docker build --platform linux/amd64 \
-            --build-arg NODE_IMAGE=docker.io/library/node:22-alpine \
-            --build-arg WEB_IMAGE=docker.io/nginxinc/nginx-unprivileged:1.27-alpine \
-            --tag ghcr.io/wl4g/authguard-web:1.0.1 \
-            https://github.com/wl4g/authguard.git#afafb6c801c0e1661a1753f4872a11d7b70d5ad5:web
 
       - name: Build console binary
         run: make build:core
@@ -389,7 +495,7 @@ jobs:
 
       - name: Capture Docker Compose E2E summary
         id: summary
-        if: always()
+        if: ${{ !cancelled() }}
         run: |
           summary=use-cases/security-autonomy-fixer/reports/00_summary.md
           if [[ -s "${summary}" ]]; then
@@ -397,18 +503,18 @@ jobs:
           fi
 
       - name: Upload Docker Compose E2E evidence
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: security-autonomy-fixer-docker-${{ needs.build-and-test.outputs.dirty_tag }}
+          name: security-autonomy-fixer-docker-${{ needs.publish-dirty.outputs.dirty_tag }}
           path: use-cases/security-autonomy-fixer/reports/
           if-no-files-found: warn
           retention-days: 14
 
   comment-final:
     name: Report PR CI result
-    needs: [build-and-test, comment-build, e2e-kubernetes, e2e-docker]
-    if: always()
+    needs: [build-and-test, build-arm64, publish-dirty, comment-build, e2e-kubernetes, e2e-docker]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -425,13 +531,13 @@ jobs:
           FLOWGENT_COMMENT_KIND: ci
           FLOWGENT_COMMENT_PHASE: final
           FLOWGENT_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          FLOWGENT_BUILD_RESULT: ${{ needs.build-and-test.result }}
+          FLOWGENT_BUILD_RESULT: ${{ needs.build-and-test.result == 'success' && needs.publish-dirty.result == 'success' && 'success' || 'failure' }}
           FLOWGENT_E2E_KUBERNETES_RESULT: ${{ needs.e2e-kubernetes.result }}
           FLOWGENT_E2E_KUBERNETES_SUMMARY_BASE64: ${{ needs.e2e-kubernetes.outputs.summary_base64 }}
           FLOWGENT_E2E_DOCKER_RESULT: ${{ needs.e2e-docker.result }}
           FLOWGENT_E2E_DOCKER_SUMMARY_BASE64: ${{ needs.e2e-docker.outputs.summary_base64 }}
-          FLOWGENT_DIRTY_TAG: ${{ needs.build-and-test.outputs.dirty_tag }}
-          FLOWGENT_DIRTY_CHART_VERSION: ${{ needs.build-and-test.outputs.dirty_chart_version }}
+          FLOWGENT_DIRTY_TAG: ${{ needs.publish-dirty.outputs.dirty_tag }}
+          FLOWGENT_DIRTY_CHART_VERSION: ${{ needs.publish-dirty.outputs.dirty_chart_version }}
         run: |
           node .github/scripts/upsert-pr-status-comment.mjs || \
             echo "::warning title=Flowgent PR CI comment::Could not publish the CI status comment."

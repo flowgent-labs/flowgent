@@ -647,6 +647,7 @@ runtime:
 # When both flags are false, repositories use the no-op FlowgentSqlScope.
 # ───────────────────────────────────────────────────────────────
 authguard-middleware:
+  nameOverride: authguard-middleware
   enabled: false
   theme:
     files: files/authguard-theme/*

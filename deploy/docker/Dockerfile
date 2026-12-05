@@ -24,8 +24,10 @@ COPY --from=builder /out/ /
 # ─── Stage 3: Runtime ───────────────────────────────────────────
 FROM ${RUNTIME_IMAGE} AS runtime-base
 
+ARG APK_MIRROR
 RUN export http_proxy="${HTTP_PROXY:-}" https_proxy="${HTTPS_PROXY:-}"; \
     if command -v apk >/dev/null; then \
+      if [ -n "${APK_MIRROR}" ]; then sed -i "s|https://dl-cdn.alpinelinux.org/alpine|${APK_MIRROR}|g" /etc/apk/repositories; fi; \
       apk add --no-cache ca-certificates tzdata curl jq bash git python3; \
     else \
       apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata curl jq bash git && rm -rf /var/lib/apt/lists/*; \
@@ -41,7 +43,8 @@ CMD ["--help"]
 
 # E2E can reuse the approved host cross-build and its verified module cache.
 FROM runtime-base AS runtime-prebuilt
-COPY bin/linux-amd64/flowgent-core /app/flowgent
+ARG TARGETARCH
+COPY bin/linux-${TARGETARCH}/flowgent-core /app/flowgent
 
 # Preserve the normal self-contained image build as the default final target.
 FROM runtime-base AS runtime

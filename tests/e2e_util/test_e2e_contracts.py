@@ -46,17 +46,15 @@ class GitHubWorkflowContractTests(unittest.TestCase):
             self.assertEqual(arguments[arguments.index("--e2e-llm-provider") + 1], "official")
             self.assertEqual(job["env"]["DEEPSEEK_API_KEY"], "${{ secrets.DEEPSEEK_API_KEY }}")
 
-    def test_authguard_web_is_built_from_the_pinned_public_release(self):
+    def test_authguard_runtime_and_web_match_the_locked_chart_release(self):
         import yaml
 
-        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-        for job_name in ("e2e-kubernetes", "e2e-docker"):
-            with self.subTest(job=job_name):
-                steps = workflow["jobs"][job_name]["steps"]
-                build = next(step["run"] for step in steps if step.get("name") == "Build pinned AuthGuard Web dependency")
-                self.assertIn("--tag ghcr.io/wl4g/authguard-web:1.0.1", build)
-                self.assertIn("https://github.com/wl4g/authguard.git#afafb6c801c0e1661a1753f4872a11d7b70d5ad5:web", build)
-                self.assertNotIn("Start isolated PostgreSQL", [step.get("name") for step in steps])
+        chart = yaml.safe_load((ROOT / "deploy/helm/flowgent/Chart.yaml").read_text())
+        version = next(dependency["version"] for dependency in chart["dependencies"]
+                       if dependency["alias"] == "authguard-middleware")
+        for image in ("authguard", "authguard-web"):
+            self.assertTrue(E2EImagesDefinitions.MATRIX[image][0].endswith(":" + version))
+            self.assertTrue(E2EImagesDefinitions.MATRIX[image][1].endswith(":" + version))
 
     def test_hosted_e2e_jobs_use_direct_registry_access(self):
         import yaml
@@ -92,6 +90,38 @@ class GitHubWorkflowContractTests(unittest.TestCase):
                         with self.subTest(workflow=name, job=job_id):
                             self.assertEqual(url, expected)
             self.assertTrue(links, f"{name} has no status-comment run links")
+
+
+class NativeCorePlatformTests(unittest.TestCase):
+    def test_native_core_override_keeps_middleware_on_declared_platforms(self):
+        with patch.dict(os.environ, {"IN_GFW": "true", "E2E_ENGINE_PLATFORM": "linux/arm64",
+                                     "FLOWGENT_E2E_CORE_PLATFORM": "linux/arm64"}, clear=True):
+            self.assertEqual(E2EImagesDefinitions.platform("flowgent"), "linux/arm64")
+            self.assertEqual(E2EImagesDefinitions.platform("alpine"), "linux/arm64")
+            self.assertEqual(E2EImagesDefinitions.platform("python"), "linux/amd64")
+            self.assertEqual(E2EImagesDefinitions.platform("authguard"), "linux/amd64")
+            self.assertTrue(E2EImagesDefinitions.get("alpine").endswith(":3.21-arm64"))
+            self.assertEqual(E2EImagesDefinitions.platform(E2EImagesDefinitions.get("alpine")), "linux/arm64")
+            environment = E2EImagesDefinitions.build_environment()
+            self.assertEqual(environment["CORE_RUNTIME_IMAGE"], E2EImagesDefinitions.get("alpine"))
+
+    def test_default_core_platform_remains_amd64_on_an_arm_engine(self):
+        with patch("sys.platform", "linux"), patch.dict(os.environ, {"IN_GFW": "true", "E2E_ENGINE_PLATFORM": "linux/arm64"}, clear=True):
+            self.assertEqual(E2EImagesDefinitions.platform("flowgent"), "linux/amd64")
+            self.assertEqual(E2EImagesDefinitions.platform("alpine"), "linux/amd64")
+            self.assertTrue(E2EImagesDefinitions.get("alpine").endswith(":3.21"))
+
+    def test_macos_arm_engine_selects_only_native_core_and_build_bases(self):
+        with patch("sys.platform", "darwin"), patch.dict(os.environ, {"IN_GFW": "true", "E2E_ENGINE_PLATFORM": "linux/arm64"}, clear=True):
+            self.assertEqual(E2EImagesDefinitions.platform("flowgent"), "linux/arm64")
+            self.assertEqual(E2EImagesDefinitions.platform("alpine"), "linux/arm64")
+            for name in ("flowgent-web", "authguard", "authguard-web", "redis", "postgres18", "python"):
+                self.assertEqual(E2EImagesDefinitions.platform(name), "linux/amd64", name)
+            self.assertTrue(E2EImagesDefinitions.get("alpine").endswith(":3.21-arm64"))
+
+    def test_macos_amd_engine_retains_amd64_core(self):
+        with patch("sys.platform", "darwin"), patch.dict(os.environ, {"E2E_ENGINE_PLATFORM": "linux/amd64"}, clear=True):
+            self.assertEqual(E2EImagesDefinitions.platform("flowgent"), "linux/amd64")
 
 
 class RuntimeDetectionTests(unittest.TestCase):
@@ -299,26 +329,6 @@ class RuntimeDetectionTests(unittest.TestCase):
                 deployer = object.__new__(docker.FlowgentDockerDeployment)
                 values = deployer._compose_environment()
                 self.assertEqual(values["FLOWGENT_E2E_CONTAINER_HTTPS_PROXY"], expected)
-
-    def test_only_account_security_can_be_embedded_by_the_same_origin(self):
-        import yaml
-        from verifier.infra._gateway_post_renderer import EnvoyGatewayManifestNormalizer
-
-        rules = [{"matches": [{"path": {"type": "Exact", "value": path}}]}
-                 for path in ("/auth/login", "/auth/account/security", "/auth/assets/")]
-        document = {"kind": "HTTPRoute", "spec": {"rules": rules}}
-        rendered = yaml.safe_load(EnvoyGatewayManifestNormalizer().render(yaml.safe_dump(document)))
-        rules = rendered["spec"]["rules"]
-        self.assertNotIn("filters", rules[0])
-        self.assertNotIn("filters", rules[2])
-        policy = rules[1]["filters"][0]["responseHeaderModifier"]["set"]
-        self.assertEqual({item["name"]: item["value"] for item in policy}, {
-            "X-Frame-Options": "SAMEORIGIN", "Content-Security-Policy": "frame-ancestors 'self'",
-        })
-        envoy = yaml.safe_load((CASE / "deploy/flowgent/config/envoy/envoy.yaml").read_text())
-        routes = envoy["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]["route_config"]["virtual_hosts"][0]["routes"]
-        account = next(route for route in routes if route["match"].get("path") == "/auth/account/security")
-        self.assertEqual({item["header"]["key"]: item["header"]["value"] for item in account["response_headers_to_add"]}, {item["name"]: item["value"] for item in policy})
 
     def test_failed_pgvector_rollout_captures_evidence_before_cleanup(self):
         pg = importlib.import_module("verifier.infra._postgres")

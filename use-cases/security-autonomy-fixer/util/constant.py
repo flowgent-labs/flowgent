@@ -57,7 +57,7 @@ class E2EOtherDefinitions:
             "verifier.web.s45_knowledge_notifications",
         ),
         "46": (
-            "Hosted Login — OAuth Session and Business Sign-out",
+            "Hosted Login — Federated Access Management and Business Sign-out",
             "verifier.web.s46_hosted_login",
         ),
         "31": ("E2E Fixer — Seed & Trigger", "verifier.agentgraph.s31_seed_trigger"),

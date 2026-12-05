@@ -56,12 +56,12 @@ class E2EImagesDefinitions:
             MIRROR + "rancher_mirrored-library-busybox:1.37.0",
         ),
         "authguard": (
-            "ghcr.io/wl4g/authguard:1.0.1",
-            MIRROR + "ghcr.io_wl4g_authguard:1.0.1",
+            "ghcr.io/wl4g/authguard:2.3.5",
+            MIRROR + "ghcr.io_wl4g_authguard:2.3.5",
         ),
         "authguard-web": (
-            "ghcr.io/wl4g/authguard-web:1.0.1",
-            MIRROR + "ghcr.io_wl4g_authguard-web:1.0.1",
+            "ghcr.io/wl4g/authguard-web:2.3.5",
+            MIRROR + "ghcr.io_wl4g_authguard-web:2.3.5",
         ),
         "envoy-gateway": (
             "docker.io/envoyproxy/gateway:v1.9.0",
@@ -113,11 +113,18 @@ class E2EImagesDefinitions:
             MIRROR + f"sonarqube:{SONARQUBE_VERSION}-arm64",
         )
     }
+    CORE_ARM_IMAGES = {
+        "alpine": ("docker.io/library/alpine:3.21", MIRROR + "alpine:3.21-arm64"),
+        "golang": (
+            "docker.io/library/golang:1.26-alpine",
+            MIRROR + "golang:1.26-alpine-arm64",
+        ),
+    }
     LOCAL_IMAGES = {
         "flowgent": "localhost/flowgent:latest",
         "flowgent-web": "localhost/flowgent-web:latest",
-        "authguard-local": "localhost/e2e-flowgent-authguard:1.0.1",
-        "authguard-web-local": "localhost/e2e-flowgent-authguard-web:1.0.1",
+        "authguard-local": "localhost/e2e-flowgent-authguard:2.3.5",
+        "authguard-web-local": "localhost/e2e-flowgent-authguard-web:2.3.5",
         "autotest-github": "localhost/e2e-autotest-github:dev",
         "autotest-sonarqube-mcp": "localhost/e2e-autotest-sonarqube-mcp:dev",
     }
@@ -171,7 +178,26 @@ class E2EImagesDefinitions:
         return cls.definition_pair(name)[int(cls.in_gfw())]
 
     @classmethod
+    def core_platform(cls) -> str:
+        requested = os.getenv("FLOWGENT_E2E_CORE_PLATFORM")
+        if requested:
+            if requested not in {"linux/amd64", "linux/arm64"}:
+                raise ValueError(
+                    "FLOWGENT_E2E_CORE_PLATFORM must be linux/amd64 or linux/arm64"
+                )
+            return requested
+        # Run sandbox seccomp against the engine's native Linux syscall ABI.
+        if (
+            sys.platform == "darwin"
+            and os.getenv("E2E_ENGINE_PLATFORM") == "linux/arm64"
+        ):
+            return "linux/arm64"
+        return "linux/amd64"
+
+    @classmethod
     def definition_pair(cls, name: str) -> tuple[str, str]:
+        if name in cls.CORE_ARM_IMAGES and cls.core_platform() == "linux/arm64":
+            return cls.CORE_ARM_IMAGES[name]
         if (
             name in cls.NATIVE_ARM_IMAGES
             and os.getenv("E2E_ENGINE_PLATFORM") == "linux/arm64"
@@ -189,6 +215,7 @@ class E2EImagesDefinitions:
                 reference in pair
                 or reference in cls.MACOS_IMAGES.get(name, ())
                 or reference in cls.NATIVE_ARM_IMAGES.get(name, ())
+                or reference in cls.CORE_ARM_IMAGES.get(name, ())
                 or reference == cls.get(name)
             ):
                 return name
@@ -202,9 +229,11 @@ class E2EImagesDefinitions:
         requested = os.getenv("FLOWGENT_E2E_PLATFORM", "linux/amd64")
         if requested != "linux/amd64":
             raise ValueError(
-                "E2E workload images use linux/amd64; macOS Solana is selected automatically"
+                "FLOWGENT_E2E_PLATFORM must stay linux/amd64; native exceptions are selected per image"
             )
         name = cls.key_for(reference) if reference else None
+        if name in {"flowgent", *cls.CORE_ARM_IMAGES}:
+            return cls.core_platform()
         native_arm = (
             name in cls.NATIVE_ARM_IMAGES
             and os.getenv("E2E_ENGINE_PLATFORM") == "linux/arm64"
@@ -228,6 +257,7 @@ class E2EImagesDefinitions:
                 *pair,
                 *cls.MACOS_IMAGES.get(name, ()),
                 *cls.NATIVE_ARM_IMAGES.get(name, ()),
+                *cls.CORE_ARM_IMAGES.get(name, ()),
             ):
                 result[reference] = cls.get(name)
         for name, reference in cls.LOCAL_IMAGES.items():
@@ -443,6 +473,7 @@ class E2EImagesDefinitions:
                 *cls.MATRIX.get(key, ()),
                 *cls.MACOS_IMAGES.get(key, ()),
                 *cls.NATIVE_ARM_IMAGES.get(key, ()),
+                *cls.CORE_ARM_IMAGES.get(key, ()),
             )
             if key and image in definitions:
                 destination = cls.definition_pair(key)

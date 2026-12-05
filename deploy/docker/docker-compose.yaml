@@ -90,13 +90,11 @@ services:
       replicas: ${ENVOY_ENABLED:-1}
     restart: unless-stopped
   authguard-authn:
-    image: ${AUTHGUARD_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard:1.0.1}
+    image: ${AUTHGUARD_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard:2.3.5}
     command:
     - --config
     - /etc/authguard/authguard.yaml
     - authn
-    - --bind
-    - 0.0.0.0:8082
     volumes:
     - ${AUTHGUARD_CONFIG:-./config/authguard.yaml}:/etc/authguard/authguard.yaml:ro
     ports:
@@ -107,7 +105,7 @@ services:
       replicas: ${AUTHGUARD_ENABLED:-0}
     restart: unless-stopped
   authguard-authz:
-    image: ${AUTHGUARD_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard:1.0.1}
+    image: ${AUTHGUARD_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard:2.3.5}
     command:
     - --config
     - /etc/authguard/authguard.yaml
@@ -122,7 +120,7 @@ services:
       replicas: ${AUTHGUARD_ENABLED:-0}
     restart: unless-stopped
   authguard-web:
-    image: ${AUTHGUARD_WEB_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard-web:1.0.1}
+    image: ${AUTHGUARD_WEB_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard-web:2.3.5}
     volumes:
     - ${FLOWGENT_REPO_DIR:-../..}/deploy/helm/flowgent/files/authguard-theme:/usr/share/nginx/html/assets/themes/custom:ro
     platform: ${FLOWGENT_PLATFORM:-linux/amd64}

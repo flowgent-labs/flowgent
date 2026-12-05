@@ -5,6 +5,7 @@ import { createBrowserRouter, Navigate, Outlet, useParams, useRouteError } from 
 import { Button, LoadingState } from '../shared/components/ui'
 import { useAppStore } from './store'
 import { AppShell } from './shell'
+import { AuthGuardAccessPage } from './authguard-access'
 import { AgentGraphRepoLayout } from '../features/agent-graphs/graph-repo-layout'
 import {
   AgentGraphSettingsLayout,
@@ -74,6 +75,7 @@ export const router = createBrowserRouter([
     children: [
       { index: true, element: <Navigate to="/dashboard" replace /> },
       { path: 'dashboard', element: page(<DashboardPage />) },
+      { path: 'access-management/*', element: <AuthGuardAccessPage /> },
       { path: 'agent-graphs', element: page(<AgentGraphsPage />) },
       { path: 'agent-graphs/new', element: page(<AgentGraphEditorPage />) },
       { path: 'graph-runs', element: page(<GraphRunsPage />) },

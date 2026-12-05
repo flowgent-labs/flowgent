@@ -24,13 +24,17 @@ static_resources:
                             envoy.filters.http.ext_authz:
                               "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                               disabled: true
+                        - match: {path: "/auth/oidc/callback"}
+                          route: {cluster: authguard_web}
+                          typed_per_filter_config:
+                            envoy.filters.http.jwt_authn:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.PerRouteConfig
+                              disabled: true
+                            envoy.filters.http.ext_authz:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                              disabled: true
                         - match: {path: "/auth/account/security"}
                           route: {cluster: authguard_web}
-                          response_headers_to_add:
-                            - header: {key: X-Frame-Options, value: SAMEORIGIN}
-                              append_action: OVERWRITE_IF_EXISTS_OR_ADD
-                            - header: {key: Content-Security-Policy, value: "frame-ancestors 'self'"}
-                              append_action: OVERWRITE_IF_EXISTS_OR_ADD
                           typed_per_filter_config:
                             envoy.filters.http.jwt_authn:
                               "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.PerRouteConfig
@@ -40,6 +44,15 @@ static_resources:
                               disabled: true
                         - match: {prefix: "/auth/assets/"}
                           route: {cluster: authguard_web}
+                          typed_per_filter_config:
+                            envoy.filters.http.jwt_authn:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.PerRouteConfig
+                              disabled: true
+                            envoy.filters.http.ext_authz:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                              disabled: true
+                        - match: {prefix: "/auth/management/api/"}
+                          route: {cluster: authz_api, prefix_rewrite: "/api/"}
                           typed_per_filter_config:
                             envoy.filters.http.jwt_authn:
                               "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.PerRouteConfig
@@ -82,7 +95,7 @@ static_resources:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
                       providers:
                         authguard:
-                          issuer: urn:authguard:e2e-flowgent:authn
+                          issuer: http://localhost:18089
                           audiences: [flowgent]
                           from_headers:
                             - name: authorization
@@ -91,7 +104,7 @@ static_resources:
                           forward: true
                           remote_jwks:
                             http_uri:
-                              uri: http://authguard-authn:8082/.well-known/jwks.json
+                              uri: http://authguard-authn:8082/auth/oidc/jwks
                               cluster: authn
                               timeout: 2s
                             cache_duration: 300s
@@ -126,6 +139,12 @@ static_resources:
       load_assignment:
         cluster_name: authz
         endpoints: [{lb_endpoints: [{endpoint: {address: {socket_address: {address: authguard-authz, port_value: 8080}}}}]}]
+    - name: authz_api
+      type: STRICT_DNS
+      connect_timeout: 2s
+      load_assignment:
+        cluster_name: authz_api
+        endpoints: [{lb_endpoints: [{endpoint: {address: {socket_address: {address: authguard-authz, port_value: 9090}}}}]}]
     - name: authguard_web
       type: STRICT_DNS
       connect_timeout: 2s

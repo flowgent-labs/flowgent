@@ -10,6 +10,8 @@ import secrets
 import subprocess
 import time
 from urllib import error, parse, request
+from http.cookies import SimpleCookie
+import uuid
 
 import yaml
 from cryptography.hazmat.primitives import serialization
@@ -60,7 +62,7 @@ for host_variable, host_value in (
     if not host_value or "://" in host_value or "/" in host_value:
         raise ValueError(f"{host_variable} must be a DNS host without scheme or path")
 APPLICATION_DISPLAY_NAME = "Flowgent Security Autonomy Fixer"
-AUTHN_ISSUER = f"urn:authguard:{config.RESOURCE_PREFIX}:authn"
+AUTHN_ISSUER = f"http://{BROWSER_HOST}:{config.LOCAL_GATEWAY_PORT}"
 AUDIENCE = "flowgent"
 DEFAULT_AUTHGUARD_DATABASE = "flowgent"
 AUTHGUARD_SCHEMA = "e2e_flowgent_authguard"
@@ -97,13 +99,27 @@ class AuthGuardRuntime:
             serialization.NoEncryption(),
         ).decode()
         public = key.public_key().public_numbers()
+        thumbprint = json.dumps(
+            {
+                "e": AuthGuardRuntime._b64url(public.e),
+                "kty": "RSA",
+                "n": AuthGuardRuntime._b64url(public.n),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        key_id = (
+            base64.urlsafe_b64encode(hashlib.sha256(thumbprint.encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
         jwks = {
             "keys": [
                 {
                     "kty": "RSA",
                     "use": "sig",
                     "alg": "RS256",
-                    "kid": f"{config.RESOURCE_PREFIX}-authn",
+                    "kid": key_id,
                     "n": AuthGuardRuntime._b64url(public.n),
                     "e": AuthGuardRuntime._b64url(public.e),
                 }
@@ -374,18 +390,23 @@ class AuthGuardRuntime:
         )
         document = {
             "authn": {
+                "totp": {"enabled": False},
+                "oidc": {
+                    "enabled": True,
+                    "clients": {
+                        "flowgent": {
+                            "grantTypes": ["authorization_code"],
+                            "tokenEndpointAuthMethod": "none",
+                            "redirectUris": [f"{AUTHN_ISSUER}/auth/oidc/callback"],
+                            "scopes": ["openid", "profile", "api"],
+                            "browserSession": True,
+                        }
+                    },
+                },
                 "standalone": {
                     "enabled": True,
                     "issuer": f"urn:authguard:{config.RESOURCE_PREFIX}:standalone",
-                    "credentialEncryptionKey": "",
                     "password": {"minLength": 12},
-                    "totp": {
-                        "enabled": False,
-                        "issuer": APPLICATION_DISPLAY_NAME,
-                        "digits": 6,
-                        "stepSeconds": 30,
-                        "skew": 1,
-                    },
                     "webauthn": {
                         "enabled": False,
                         "rpId": "",
@@ -401,7 +422,7 @@ class AuthGuardRuntime:
                         "clientSecret": "${AUTHGUARD_GITHUB_CLIENT_SECRET}",
                         "callbackUrl": (
                             f"http://{BROWSER_HOST}:{config.LOCAL_GATEWAY_PORT}"
-                            "/auth/oauth2/github/callback"
+                            "/auth/federation/oauth2/github/callback"
                         ),
                         "authorization": {
                             "endpoint": f"{mock_url}/github/login/oauth/authorize",
@@ -434,6 +455,7 @@ class AuthGuardRuntime:
                 },
             },
             "server": {
+                "authn_port": 8082,
                 "service_name": "authguard-authz",
                 "host": "0.0.0.0",
                 "port": 8080,
@@ -647,6 +669,7 @@ class AuthGuardRuntime:
                     },
                 },
                 "postgresql": {"enabled": False},
+                "jaeger": {"enabled": False},
                 "envoy_gateway": {
                     "enabled": True,
                     "nameOverride": ENVOY_GATEWAY_NAME,
@@ -966,105 +989,224 @@ class AuthGuardRuntime:
             return response.code, response.headers, response_body(response)
 
     @staticmethod
+    def _browser_login(
+        authn_port: int,
+        *,
+        mock_port: int | None = None,
+        credentials: tuple[str, str] | None = None,
+    ) -> tuple[str, str]:
+        """Complete the real AS ceremony and S256 code exchange over a private tunnel."""
+        opener = request.build_opener(
+            type(
+                "NoRedirect",
+                (request.HTTPRedirectHandler,),
+                {"redirect_request": lambda *_: None},
+            )()
+        )
+        cookies = SimpleCookie()
+
+        def send(path: str, *, payload: dict | None = None, form: dict | None = None):
+            body = json.dumps(payload).encode() if payload is not None else None
+            content_type = "application/json"
+            if form is not None:
+                body = parse.urlencode(form).encode()
+                content_type = "application/x-www-form-urlencoded"
+            headers = {
+                "Host": parse.urlsplit(AUTHN_ISSUER).netloc,
+                "Content-Type": content_type,
+                "Cookie": "; ".join(
+                    f"{key}={value.value}" for key, value in cookies.items()
+                ),
+            }
+            req = request.Request(
+                f"http://127.0.0.1:{authn_port}{path}", data=body, headers=headers
+            )
+            try:
+                response = opener.open(req, timeout=20)
+            except error.HTTPError as failure:
+                response = failure
+            with response:
+                for value in response.headers.get_all("Set-Cookie", []):
+                    cookies.load(value)
+                raw = response.read()
+                document = (
+                    json.loads(raw)
+                    if raw and response.headers.get_content_type() == "application/json"
+                    else {}
+                )
+                return response.status, response.headers, document
+
+        if credentials is not None:
+            username, password = credentials
+            status, _, ceremony = send(
+                "/auth/password/register",
+                payload={
+                    "login": username,
+                    "password": password,
+                    "displayName": ACCEPTANCE_DISPLAY_NAME,
+                },
+            )
+            if status == 409:
+                status, _, ceremony = send(
+                    "/auth/password/verify",
+                    payload={"login": username, "password": password},
+                )
+            if status != 200 or "accessToken" in ceremony:
+                raise RuntimeError(f"Password AS ceremony failed: HTTP {status}")
+        else:
+            status, _, connection = send("/auth/federation/oauth2/github/connect")
+            if status != 200 or mock_port is None:
+                raise RuntimeError(f"GitHub federation connect failed: HTTP {status}")
+            provider = parse.urlsplit(connection["authorizationUri"])
+            try:
+                opener.open(
+                    f"http://127.0.0.1:{mock_port}{provider.path}?{provider.query}",
+                    timeout=20,
+                )
+                raise RuntimeError("GitHub provider did not return a callback")
+            except error.HTTPError as response:
+                if response.code not in (302, 303):
+                    raise
+                callback = parse.urlsplit(response.headers["Location"])
+            status, _, _ = send(callback.path + "?" + callback.query)
+            if status not in (200, 303):
+                raise RuntimeError(f"GitHub AS callback failed: HTTP {status}")
+
+        verifier = secrets.token_urlsafe(48)
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
+        state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+        redirect = f"{AUTHN_ISSUER}/auth/oidc/callback"
+        status, headers, _ = send(
+            "/auth/oidc/authorize?"
+            + parse.urlencode(
+                {
+                    "client_id": "flowgent",
+                    "redirect_uri": redirect,
+                    "response_type": "code",
+                    "scope": "openid profile api",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": state,
+                    "nonce": nonce,
+                }
+            )
+        )
+        result = parse.parse_qs(parse.urlsplit(headers.get("Location", "")).query)
+        if status != 303 or result.get("state") != [state] or "code" not in result:
+            raise RuntimeError(
+                f"OIDC authorization did not issue a bound code: HTTP {status}"
+            )
+        status, _, tokens = send(
+            "/auth/oidc/token",
+            form={
+                "grant_type": "authorization_code",
+                "client_id": "flowgent",
+                "redirect_uri": redirect,
+                "code": result["code"][0],
+                "code_verifier": verifier,
+            },
+        )
+        if status != 200 or not tokens.get("access_token"):
+            raise RuntimeError(f"OIDC token exchange failed: HTTP {status}")
+        status, _, session = send("/auth/session")
+        principal = session.get("principal", {})
+        if status != 200 or not principal.get("principalId"):
+            raise RuntimeError(f"OIDC browser session failed: HTTP {status}")
+        if uuid.UUID(principal["principalId"]).version != 7:
+            raise RuntimeError("AuthN did not generate a UUIDv7 Principal")
+        return tokens["access_token"], principal["principalId"]
+
+    @staticmethod
     def _social_login(namespace: str, mock_github_namespace: str) -> tuple[str, str]:
-        authn_service = f"{AUTHGUARD_NAME}-authn"
         with (
-            AuthGuardRuntime._forward(namespace, authn_service, 8082) as authn_port,
+            AuthGuardRuntime._forward(
+                namespace, f"{AUTHGUARD_NAME}-authn", 8082
+            ) as authn_port,
             AuthGuardRuntime._forward(
                 mock_github_namespace, MOCK_GITHUB_NAME, 8080
             ) as mock_port,
         ):
-            no_redirect = request.build_opener(
-                type(
-                    "NoRedirect",
-                    (request.HTTPRedirectHandler,),
-                    {"redirect_request": lambda *_: None},
-                )()
-            )
-
-            def redirect_location(url: str, host: str | None = None) -> str:
-                headers = {"Host": host} if host else {}
-                try:
-                    no_redirect.open(request.Request(url, headers=headers), timeout=15)
-                except error.HTTPError as response:
-                    if response.code in (302, 303, 307, 308) and response.headers.get(
-                        "Location"
-                    ):
-                        return response.headers["Location"]
-                    raise
-                raise RuntimeError(f"expected OAuth redirect from {url}")
-
-            first = redirect_location(
-                f"http://127.0.0.1:{authn_port}/auth/oauth2/github/authorize?return_uri=%2Fapi%2Fv1%2F{config.NAMESPACE_ID}%2Fflows",
-                APPLICATION_HOST,
-            )
-            provider = parse.urlsplit(first)
-            callback = parse.urlsplit(
-                redirect_location(
-                    f"http://127.0.0.1:{mock_port}{provider.path}?{provider.query}"
-                )
-            )
-            req = request.Request(
-                f"http://127.0.0.1:{authn_port}{callback.path}?{callback.query}",
-                headers={"Host": APPLICATION_HOST},
-            )
-            with request.urlopen(req, timeout=20) as response:
-                login = json.loads(response.read())
-        token = login.get("accessToken", "")
-        principal_id = login.get("principal", {}).get("principalId", "")
-        if not token or not principal_id:
-            raise RuntimeError(
-                "GitHub AuthN did not return a canonical Principal session"
-            )
-        return token, principal_id
+            return AuthGuardRuntime._browser_login(authn_port, mock_port=mock_port)
 
     @staticmethod
     def _standalone_login(namespace: str) -> tuple[str, str]:
-        username, password = AuthGuardRuntime._ensure_acceptance_credentials(namespace)
-        authn_service = f"{AUTHGUARD_NAME}-authn"
-        with AuthGuardRuntime._forward(namespace, authn_service, 8082) as authn_port:
-            payload = {
-                "login": username,
-                "displayName": ACCEPTANCE_DISPLAY_NAME,
-                "password": password,
-            }
-            status, _, login = AuthGuardRuntime._api(
-                authn_port,
-                "/auth/standalone/register",
-                "",
+        credentials = AuthGuardRuntime._ensure_acceptance_credentials(namespace)
+        with AuthGuardRuntime._forward(
+            namespace, f"{AUTHGUARD_NAME}-authn", 8082
+        ) as port:
+            return AuthGuardRuntime._browser_login(port, credentials=credentials)
+
+    @staticmethod
+    def _install_policy(
+        port: int,
+        api_token: str,
+        principal_id: str,
+        acceptance_principal_id: str | None = None,
+    ) -> None:
+        groups = {}
+        for name in (
+            "global-platform-security",
+            "security-automation-owners",
+            "emea-appsec",
+            "global-model-risk",
+            "global-regulatory-audit",
+        ):
+            status, _, result = AuthGuardRuntime._api(
+                port,
+                "/api/v1/principal-discovery/search",
+                api_token,
                 "POST",
-                payload,
-                {"Host": APPLICATION_HOST},
+                {
+                    "text": name,
+                    "kinds": ["GROUP"],
+                    "provider_ids": ["e2e-flowgent-corporate-ldap"],
+                    "per_provider_limit": 20,
+                    "cursors": {},
+                },
             )
-            if status == 409:
-                status, _, login = AuthGuardRuntime._api(
-                    authn_port,
-                    "/auth/standalone/login",
-                    "",
-                    "POST",
-                    {
-                        "login": username,
-                        "password": password,
-                        "totp": None,
-                        "returnTo": "/dashboard",
-                    },
-                    {"Host": APPLICATION_HOST},
+            candidates = result.get("principals", [])
+            if status != 200 or len(candidates) != 1:
+                raise RuntimeError(f"LDAP discovery failed for {name}: HTTP {status}")
+            status, _, principal = AuthGuardRuntime._api(
+                port,
+                "/api/v1/principal-discovery/materialize",
+                api_token,
+                "POST",
+                {"reference": candidates[0]["reference"]},
+            )
+            if status != 201 or uuid.UUID(principal["id"]).version != 7:
+                raise RuntimeError(
+                    f"LDAP materialization failed for {name}: HTTP {status}"
                 )
-        token = login.get("accessToken", "")
-        principal_id = login.get("principal", {}).get("principalId", "")
-        amr = login.get("principal", {}).get("amr", [])
-        if status != 200 or not token or not principal_id or "pwd" not in amr:
-            raise RuntimeError(
-                "standalone acceptance login did not return a canonical password session: "
-                f"HTTP {status} amr={amr}"
-            )
-        return token, principal_id
+            groups[name] = principal["id"]
+        status, _, current = AuthGuardRuntime._api(port, "/api/v1/policy", api_token)
+        if status != 200:
+            raise RuntimeError(f"Read AuthGuard policy failed: HTTP {status}")
+        revision = int(current["revision"])
+        status, _, updated = AuthGuardRuntime._api(
+            port,
+            "/api/v1/policy",
+            api_token,
+            "PUT",
+            AuthGuardRuntime._policy(
+                revision, principal_id, acceptance_principal_id, group_principals=groups
+            ),
+            {"If-Match": str(revision)},
+        )
+        if status != 200 or int(updated.get("revision", 0)) <= revision:
+            raise RuntimeError(f"Replace AuthGuard policy failed: HTTP {status}")
 
     @staticmethod
     def _policy(
         revision: int,
         github_principal_id: str,
         acceptance_principal_id: str | None = None,
+        *,
+        group_principals: dict[str, str],
     ) -> dict:
         methods = {
             "flowgent.api.read": ["GET"],
@@ -1083,7 +1225,7 @@ class AuthGuardRuntime:
                 )
                 matchers.append(
                     {
-                        "id": f"{action.rsplit('.', 1)[-1]}-depth-{depth}",
+                        "id": f"019c3a51-0000-7000-8000-{(list(methods).index(action) + 1) * 100 + depth:012x}",
                         "methods": action_methods,
                         "hosts": [],
                         "path": f"/api/v1/{{namespace}}/{suffix}",
@@ -1100,31 +1242,31 @@ class AuthGuardRuntime:
             )
         roles = [
             {
-                "id": "flowgent-platform-security-admin",
+                "id": "019c3a51-0000-7000-8000-000000000001",
                 "name": "Global Platform Security Administrator",
                 "description": "Break-glass governed administration of Flowgent security automation",
                 "action_ids": list(methods),
             },
             {
-                "id": "flowgent-security-automation-owner",
+                "id": "019c3a51-0000-7000-8000-000000000002",
                 "name": "Security Automation Owner",
                 "description": "Own, operate, and retire security autonomy workflows",
                 "action_ids": list(methods),
             },
             {
-                "id": "flowgent-security-analyst",
+                "id": "019c3a51-0000-7000-8000-000000000003",
                 "name": "Application Security Analyst",
                 "description": "Investigate findings and operate remediation graphs without destructive administration",
                 "action_ids": ["flowgent.api.read", "flowgent.api.operate"],
             },
             {
-                "id": "flowgent-model-risk-approver",
+                "id": "019c3a51-0000-7000-8000-000000000004",
                 "name": "Independent Model Risk Approver",
                 "description": "Review evidence and resolve human approval gates",
                 "action_ids": ["flowgent.api.read", "flowgent.api.operate"],
             },
             {
-                "id": "flowgent-regulatory-auditor",
+                "id": "019c3a51-0000-7000-8000-000000000005",
                 "name": "Regulatory Auditor",
                 "description": "Read-only access to runs, traces, approvals, and immutable evidence",
                 "action_ids": ["flowgent.api.read"],
@@ -1133,57 +1275,57 @@ class AuthGuardRuntime:
         tenant_scope = "urn:iam:prod:flowgent:global:example-corp:namespace/**"
         bindings = [
             {
-                "id": "github-e2e-platform-admin",
+                "id": "019c3a51-0000-7000-8000-000000000006",
                 "principal_id": github_principal_id,
-                "role_id": "flowgent-platform-security-admin",
+                "role_id": "019c3a51-0000-7000-8000-000000000001",
                 "effect": "ALLOW",
                 "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{config.NAMESPACE_ID}/**",
                 "conditions": {},
             },
             {
-                "id": "github-e2e-denied-graph",
+                "id": "019c3a51-0000-7000-8000-000000000007",
                 "principal_id": github_principal_id,
-                "role_id": "flowgent-platform-security-admin",
+                "role_id": "019c3a51-0000-7000-8000-000000000001",
                 "effect": "DENY",
                 "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{config.NAMESPACE_ID}/agent-graphs/security-autonomy-fixer/**",
                 "conditions": {},
             },
             {
-                "id": "ldap-platform-security",
-                "principal_id": "principal-global-platform-security",
-                "role_id": "flowgent-platform-security-admin",
+                "id": "019c3a51-0000-7000-8000-000000000008",
+                "principal_id": group_principals["global-platform-security"],
+                "role_id": "019c3a51-0000-7000-8000-000000000001",
                 "effect": "ALLOW",
                 "resource_urn": tenant_scope,
                 "conditions": {},
             },
             {
-                "id": "ldap-security-automation-owner",
-                "principal_id": "principal-security-automation-owners",
-                "role_id": "flowgent-security-automation-owner",
+                "id": "019c3a51-0000-7000-8000-000000000009",
+                "principal_id": group_principals["security-automation-owners"],
+                "role_id": "019c3a51-0000-7000-8000-000000000002",
                 "effect": "ALLOW",
                 "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{config.NAMESPACE_ID}/**",
                 "conditions": {},
             },
             {
-                "id": "ldap-emea-appsec",
-                "principal_id": "principal-emea-appsec",
-                "role_id": "flowgent-security-analyst",
+                "id": "019c3a51-0000-7000-8000-00000000000a",
+                "principal_id": group_principals["emea-appsec"],
+                "role_id": "019c3a51-0000-7000-8000-000000000003",
                 "effect": "ALLOW",
                 "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{config.NAMESPACE_ID}/**",
                 "conditions": {},
             },
             {
-                "id": "ldap-model-risk",
-                "principal_id": "principal-global-model-risk",
-                "role_id": "flowgent-model-risk-approver",
+                "id": "019c3a51-0000-7000-8000-00000000000b",
+                "principal_id": group_principals["global-model-risk"],
+                "role_id": "019c3a51-0000-7000-8000-000000000004",
                 "effect": "ALLOW",
                 "resource_urn": tenant_scope,
                 "conditions": {"subject": {"mfa": True}},
             },
             {
-                "id": "ldap-regulatory-audit",
-                "principal_id": "principal-global-regulatory-audit",
-                "role_id": "flowgent-regulatory-auditor",
+                "id": "019c3a51-0000-7000-8000-00000000000c",
+                "principal_id": group_principals["global-regulatory-audit"],
+                "role_id": "019c3a51-0000-7000-8000-000000000005",
                 "effect": "ALLOW",
                 "resource_urn": tenant_scope,
                 "conditions": {},
@@ -1192,9 +1334,9 @@ class AuthGuardRuntime:
         if acceptance_principal_id:
             bindings.append(
                 {
-                    "id": "standalone-acceptance-platform-admin",
+                    "id": "019c3a51-0000-7000-8000-00000000000d",
                     "principal_id": acceptance_principal_id,
-                    "role_id": "flowgent-platform-security-admin",
+                    "role_id": "019c3a51-0000-7000-8000-000000000001",
                     "effect": "ALLOW",
                     "resource_urn": (
                         "urn:iam:prod:flowgent:global:example-corp:namespace/"
@@ -1294,71 +1436,10 @@ class AuthGuardRuntime:
             namespace, "AUTHGUARD__AUTHZ__API__TOKEN"
         )
         authz_service = AUTHGUARD_NAME
-        materializations = (
-            ("global-platform-security", "GROUP", "principal-global-platform-security"),
-            (
-                "security-automation-owners",
-                "GROUP",
-                "principal-security-automation-owners",
-            ),
-            ("emea-appsec", "GROUP", "principal-emea-appsec"),
-            ("global-model-risk", "GROUP", "principal-global-model-risk"),
-            ("global-regulatory-audit", "GROUP", "principal-global-regulatory-audit"),
-        )
         with AuthGuardRuntime._forward(namespace, authz_service, 9090) as port:
-            for text_value, kind, principal_id in materializations:
-                status, _, result = AuthGuardRuntime._api(
-                    port,
-                    "/api/v1/principal-discovery/search",
-                    api_token,
-                    "POST",
-                    {
-                        "text": text_value,
-                        "kinds": [kind],
-                        "provider_ids": ["e2e-flowgent-corporate-ldap"],
-                        "per_provider_limit": 20,
-                        "cursors": {},
-                    },
-                )
-                candidates = result.get("principals", [])
-                if status != 200 or len(candidates) != 1:
-                    raise RuntimeError(
-                        f"LDAP discovery failed for {text_value}: HTTP {status} candidates={len(candidates)}"
-                    )
-                status, _, _ = AuthGuardRuntime._api(
-                    port,
-                    "/api/v1/principal-discovery/materialize",
-                    api_token,
-                    "POST",
-                    {
-                        "principal_id": principal_id,
-                        "reference": candidates[0]["reference"],
-                    },
-                )
-                if status != 201:
-                    raise RuntimeError(
-                        f"LDAP materialization failed for {text_value}: HTTP {status}"
-                    )
-            status, headers, current = AuthGuardRuntime._api(
-                port, "/api/v1/policy", api_token
+            AuthGuardRuntime._install_policy(
+                port, api_token, github_principal_id, acceptance_principal_id
             )
-            if status != 200:
-                raise RuntimeError(f"read AuthGuard policy failed: HTTP {status}")
-            revision = int(current.get("revision", 1))
-            status, _, persisted = AuthGuardRuntime._api(
-                port,
-                "/api/v1/policy",
-                api_token,
-                "PUT",
-                AuthGuardRuntime._policy(
-                    revision,
-                    github_principal_id,
-                    acceptance_principal_id,
-                ),
-                {"If-Match": str(revision)},
-            )
-            if status != 200 or int(persisted.get("revision", 0)) <= revision:
-                raise RuntimeError(f"replace AuthGuard policy failed: HTTP {status}")
 
         if verify_resource_scope:
             # Config import intentionally follows Helm deployment in runner.py.
@@ -1405,13 +1486,15 @@ class AuthGuardRuntime:
                 "",
                 headers={"Host": APPLICATION_HOST},
             )
-            application = metadata.get("application", {})
+            application = metadata.get("bizApp", {})
             if status != 200 or application.get("id") != "flowgent":
                 raise RuntimeError(
                     f"AuthN Application metadata failed: HTTP {status} application={application}"
                 )
             standalone = metadata.get("standalone", {})
-            if not standalone.get("password") or standalone.get("totp"):
+            if not standalone.get("password", {}).get("enabled") or standalone.get(
+                "password", {}
+            ).get("totp", {}).get("enabled"):
                 raise RuntimeError(
                     "acceptance login metadata must enable password and omit TOTP: "
                     f"{standalone}"
@@ -1451,7 +1534,9 @@ class AuthGuardRuntime:
                     else graph_page.get("items", [])
                 )
                 visible_agent_graph_ids = {
-                    item.get("agent_graph_id") for item in graph_items if isinstance(item, dict)
+                    item.get("agent_graph_id")
+                    for item in graph_items
+                    if isinstance(item, dict)
                 }
                 if "security-autonomy-fixer" in visible_agent_graph_ids:
                     raise RuntimeError(

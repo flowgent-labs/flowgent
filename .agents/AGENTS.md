@@ -51,7 +51,9 @@
   never add `deploy/helm/e2e-*` charts or case-owned middleware copies.
   Case initialization and verification belong to the infrastructure verifier;
   AuthGuard uses the formal chart dependency, matching AgentVault integration.
-- Workload images use linux/amd64. macOS Solana uses its prescribed arm64 image;
+- Workload images default to linux/amd64. On macOS with an arm64 engine,
+  only the Flowgent backend uses native linux/arm64 so sandbox seccomp runs
+  against the native syscall ABI. macOS Solana uses its prescribed arm64 image;
   SonarQube uses the same official version natively on arm64 engines.
   Registry and build arguments come from E2EImagesDefinitions.
 - E2E scenario files use `verifier/<scenario>/sNN_description.py`, with class

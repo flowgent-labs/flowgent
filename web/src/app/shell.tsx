@@ -5,22 +5,24 @@ import {
   BrainCircuit,
   ChevronDown,
   CircleGauge,
-  Languages,
   LogOut,
   Menu,
-  Moon,
   Network,
   Orbit,
   Settings,
-  ShieldCheck,
   Sparkles,
-  Sun,
   Waypoints,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { Suspense, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { NavLink, Outlet } from 'react-router-dom'
-import { Modal } from '../shared/components/ui'
+import {
+  AuthGuardBoundary,
+  AuthGuardMenus,
+  useAccessNavigation,
+  useAuthGuardPreferences,
+} from './authguard-access'
+import { defaultAuthGuardUiContext } from './authguard-context'
 import { useAppStore } from './store'
 import { namespaceSettingsPath } from './paths'
 
@@ -48,43 +50,49 @@ function BrandMark() {
 export function AppShell() {
   const { t } = useTranslation()
   const [mobileOpen, setMobileOpen] = useState(false)
+  const access = useAccessNavigation()
   return (
-    <div className="app-shell">
-      <aside className="topbar">
-        <NavLink to="/dashboard" className="topbar__brand" aria-label={t('app.name')}>
-          <BrandMark />
-          <div className="brand-copy">
-            <strong>{t('app.name')}</strong>
-            <span>{t('app.console')}</span>
-          </div>
-        </NavLink>
-        <button
-          type="button"
-          className="mobile-menu"
-          onClick={() => setMobileOpen((value) => !value)}
-          aria-label={t('nav.open')}
-          aria-expanded={mobileOpen}
-        >
-          <Menu size={20} />
-        </button>
-        <nav
-          className={`global-nav${mobileOpen ? ' global-nav--open' : ''}`}
-          aria-label={t('nav.primary')}
-          onClick={() => setMobileOpen(false)}
-        >
-          {globalNav.map(({ to, label, icon: Icon }) => (
-            <NavLink key={to} to={to}>
-              <Icon size={16} />
-              <span>{t(label)}</span>
-            </NavLink>
-          ))}
-        </nav>
-      </aside>
+    <div className={`app-shell${access.active ? ' app-shell--access' : ''}`}>
+      {!access.active && (
+        <aside className="topbar">
+          <NavLink to="/dashboard" className="topbar__brand" aria-label={t('app.name')}>
+            <BrandMark />
+            <div className="brand-copy">
+              <strong>{t('app.name')}</strong>
+              <span>{t('app.console')}</span>
+            </div>
+          </NavLink>
+          <button
+            type="button"
+            className="mobile-menu"
+            onClick={() => setMobileOpen((value) => !value)}
+            aria-label={t('nav.open')}
+            aria-expanded={mobileOpen}
+          >
+            <Menu size={20} />
+          </button>
+          <nav
+            className={`global-nav${mobileOpen ? ' global-nav--open' : ''}`}
+            aria-label={t('nav.primary')}
+            onClick={() => setMobileOpen(false)}
+          >
+            {globalNav.map(({ to, label, icon: Icon }) => (
+              <NavLink key={to} to={to}>
+                <Icon size={16} />
+                <span>{t(label)}</span>
+              </NavLink>
+            ))}
+            <button type="button" onClick={access.enter}>
+              {t('nav.accessManagement')}
+            </button>
+          </nav>
+        </aside>
+      )}
       <section className="workspace-shell">
         <header className="utility-bar">
           <AccountMenu />
         </header>
-        <main className="page">
+        <main className={access.active ? 'page page--access' : 'page'}>
           <Outlet />
         </main>
       </section>
@@ -95,13 +103,12 @@ export function AppShell() {
 function AccountMenu() {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
-  const [securityOpen, setSecurityOpen] = useState(false)
+  const [signingOut, setSigningOut] = useState(false)
+  const [signOutError, setSignOutError] = useState(false)
+  const access = useAccessNavigation()
+  const preferences = useAuthGuardPreferences()
   const menuRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
-  const locale = useAppStore((state) => state.locale)
-  const theme = useAppStore((state) => state.theme)
-  const setLocale = useAppStore((state) => state.setLocale)
-  const setTheme = useAppStore((state) => state.setTheme)
   const namespace = useAppStore((state) => state.namespace)
   const authGuard = useAppStore((state) => state.authGuard)
   const displayName = authGuard.displayName || t('header.signedInUser')
@@ -118,7 +125,7 @@ function AccountMenu() {
   useEffect(() => {
     if (!open) return
     const outside = (event: PointerEvent) =>
-      !menuRef.current?.contains(event.target as Node) && setOpen(false)
+      !event.composedPath().includes(menuRef.current as EventTarget) && setOpen(false)
     const key = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setOpen(false)
@@ -162,42 +169,28 @@ function AccountMenu() {
                 <span>{secondary}</span>
               </div>
             </div>
-            <MenuSetting icon={<Languages size={16} />} label={t('header.language')}>
-              <Segmented
-                value={locale}
-                options={[
-                  ['en', t('header.english')],
-                  ['zh', t('header.chinese')],
-                ]}
-                onChange={(value) => setLocale(value as 'en' | 'zh')}
-              />
-            </MenuSetting>
-            <MenuSetting
-              icon={theme === 'dark' ? <Moon size={16} /> : <Sun size={16} />}
-              label={t('header.appearance')}
-            >
-              <Segmented
-                value={theme}
-                options={[
-                  ['light', t('header.light')],
-                  ['dark', t('header.dark')],
-                  ['system', t('header.system')],
-                ]}
-                onChange={(value) => setTheme(value as 'light' | 'dark' | 'system')}
-              />
-            </MenuSetting>
+            <AuthGuardBoundary>
+              <Suspense fallback={null}>
+                <AuthGuardMenus.language {...preferences} />
+              </Suspense>
+            </AuthGuardBoundary>
+            <AuthGuardBoundary>
+              <Suspense fallback={null}>
+                <AuthGuardMenus.theme {...preferences} />
+              </Suspense>
+            </AuthGuardBoundary>
+            <AuthGuardBoundary>
+              <Suspense fallback={null}>
+                <AuthGuardMenus.access
+                  {...preferences}
+                  authguard_on_access_management={() => {
+                    setOpen(false)
+                    access.enter()
+                  }}
+                />
+              </Suspense>
+            </AuthGuardBoundary>
             <div className="account-menu__links">
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setOpen(false)
-                  setSecurityOpen(true)
-                }}
-              >
-                <ShieldCheck size={16} />
-                {t('header.security', { defaultValue: 'Account security' })}
-              </button>
               <NavLink
                 role="menuitem"
                 to={namespaceSettingsPath(namespace)}
@@ -209,35 +202,28 @@ function AccountMenu() {
               <button
                 type="button"
                 role="menuitem"
+                disabled={signingOut}
                 onClick={() => {
-                  void fetch('/auth/logout', {
-                    method: 'POST',
-                    credentials: 'same-origin',
-                  }).finally(() => {
-                    window.location.assign('/auth/login?return_to=%2Fdashboard')
-                  })
+                  setSigningOut(true)
+                  setSignOutError(false)
+                  void fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' })
+                    .then((response) => {
+                      if (!response.ok) throw new Error('Sign-out failed')
+                      useAppStore.getState().setAuthGuard(defaultAuthGuardUiContext)
+                      window.location.assign('/auth/login?return_to=%2Fdashboard')
+                    })
+                    .catch(() => setSignOutError(true))
+                    .finally(() => setSigningOut(false))
                 }}
               >
                 <LogOut size={16} />
                 {t('header.signOut', { defaultValue: 'Sign out' })}
               </button>
+              {signOutError && <p role="alert">Sign-out failed. Please retry.</p>}
             </div>
           </div>
         )}
       </div>
-      <Modal
-        open={securityOpen}
-        wide
-        title={t('header.security')}
-        onClose={() => setSecurityOpen(false)}
-      >
-        <iframe
-          className="authguard-security-frame"
-          data-testid="authguard-security-frame"
-          src="/auth/account/security?embedded=1"
-          title={t('header.security')}
-        />
-      </Modal>
     </>
   )
 }
@@ -255,51 +241,5 @@ function AccountAvatar({
     <span className={`avatar${large ? ' avatar--large' : ''}`}>
       {logo ? <img src={logo} alt="" data-testid="account-brand-logo" /> : initials || 'FG'}
     </span>
-  )
-}
-
-function MenuSetting({
-  icon,
-  label,
-  children,
-}: {
-  icon: React.ReactNode
-  label: string
-  children: React.ReactNode
-}) {
-  return (
-    <section className="menu-setting">
-      <div className="menu-setting__label">
-        {icon}
-        <span>{label}</span>
-      </div>
-      {children}
-    </section>
-  )
-}
-
-function Segmented({
-  value,
-  options,
-  onChange,
-}: {
-  value: string
-  options: Array<[string, string]>
-  onChange: (value: string) => void
-}) {
-  return (
-    <div className="segmented">
-      {options.map(([option, label]) => (
-        <button
-          type="button"
-          className={value === option ? 'is-active' : ''}
-          aria-pressed={value === option}
-          onClick={() => onChange(option)}
-          key={option}
-        >
-          {label}
-        </button>
-      ))}
-    </div>
   )
 }

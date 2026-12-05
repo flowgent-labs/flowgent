@@ -7,6 +7,7 @@ on:
 
 concurrency:
   group: flowgent-release
+  queue: max
   cancel-in-progress: false
 
 jobs:
@@ -15,13 +16,16 @@ jobs:
     if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      actions: read
+      contents: read
       issues: write
       pull-requests: write
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
-      should_release: ${{ steps.version.outputs.should_release }}
+      published: ${{ steps.version.outputs.published }}
+      dirty_tag: ${{ steps.source.outputs.dirty_tag }}
+      dirty_chart_version: ${{ steps.source.outputs.dirty_chart_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,147 +43,156 @@ jobs:
           node .github/scripts/upsert-pr-status-comment.mjs || \
             echo "::warning title=Flowgent Release comment::Could not publish the release status comment."
 
+      - name: Verify the merged tree and successful PR CI
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch origin "refs/pull/${PR_NUMBER}/head"
+          test "$(git rev-parse FETCH_HEAD)" = "${HEAD_SHA}"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'FETCH_HEAD^{tree}')"
+          run_id=$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
+            -f event=pull_request -f head_sha="${HEAD_SHA}" -f per_page=100 \
+            --jq '.workflow_runs | max_by(.run_number) | select(.status == "completed" and .conclusion == "success") | .id')
+          test -n "${run_id}"
+          echo "Promoting artifacts tested in CI run ${run_id}."
+          short_sha="${HEAD_SHA:0:8}"
+          base_chart_version=$(awk '/^version:/ { print $2; exit }' deploy/helm/flowgent/Chart.yaml)
+          echo "dirty_tag=dirty-pr${PR_NUMBER}-${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "dirty_chart_version=${base_chart_version}-dirty.pr${PR_NUMBER}.g${short_sha}" >> "$GITHUB_OUTPUT"
+
       - name: Determine release version
         id: version
-        shell: bash
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
-          if grep -qiE '^refactor:' <<< "${PR_TITLE}"; then
-            bump=major
-          elif grep -qiE '^feat:' <<< "${PR_TITLE}"; then
-            bump=minor
-          elif grep -qiE '^fix:' <<< "${PR_TITLE}"; then
-            bump=patch
-          else
-            echo "PR title does not trigger a release (only refactor:, feat:, fix:)."
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          head_tag=$(git tag --points-at HEAD -l 'v[0-9]*' --sort=-v:refname | head -1)
+          head_tag=$(git tag --points-at HEAD -l 'v[0-9]*' --sort=-v:refname | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | head -1)
           if [[ -n "${head_tag}" ]]; then
             echo "version=${head_tag#v}" >> "$GITHUB_OUTPUT"
             echo "tag=${head_tag}" >> "$GITHUB_OUTPUT"
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "published=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
-          latest=$(git tag -l 'v[0-9]*' --sort=-v:refname | head -1)
+          latest=$(git tag -l 'v[0-9]*' --sort=-v:refname | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | head -1)
           latest=${latest:-v0.0.0}
           IFS=. read -r major minor patch <<< "${latest#v}"
-          case "${bump}" in
-            major) major=$((major + 1)); minor=0; patch=0 ;;
-            minor) minor=$((minor + 1)); patch=0 ;;
-            patch) patch=$((patch + 1)) ;;
-          esac
+          if grep -qiE '^refactor(\([^)]+\))?:' <<< "${PR_TITLE}"; then
+            major=$((major + 1)); minor=0; patch=0
+          elif grep -qiE '^feat(\([^)]+\))?:' <<< "${PR_TITLE}"; then
+            minor=$((minor + 1)); patch=0
+          else
+            patch=$((patch + 1))
+          fi
           echo "version=${major}.${minor}.${patch}" >> "$GITHUB_OUTPUT"
           echo "tag=v${major}.${minor}.${patch}" >> "$GITHUB_OUTPUT"
-          echo "should_release=true" >> "$GITHUB_OUTPUT"
-
-      - name: Tag release commit
-        if: steps.version.outputs.should_release == 'true' && steps.version.outputs.tag != ''
-        env:
-          TAG: ${{ steps.version.outputs.tag }}
-        run: |
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            echo "Release tag ${TAG} already exists."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "${TAG}" -m "Release ${TAG}"
-          git push origin "${TAG}"
+          echo "published=false" >> "$GITHUB_OUTPUT"
 
   publish:
-    name: Publish official artifacts
+    name: Promote tested artifacts
     needs: prepare
-    if: needs.prepare.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: write
       packages: write
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
           fetch-depth: 0
-
-      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ github.token }}
 
-      - name: Build and publish runtime image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/docker/Dockerfile
-          push: true
-          platforms: linux/amd64,linux/arm64
-          build-args: BUILD_TAGS=x402
-          labels: |
-            org.opencontainers.image.revision=${{ github.event.pull_request.merge_commit_sha }}
-            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
-          tags: |
-            ghcr.io/flowgent-labs/flowgent:${{ needs.prepare.outputs.version }}
-            ghcr.io/flowgent-labs/flowgent:latest
-          cache-from: type=gha,scope=flowgent-runtime
-          cache-to: type=gha,mode=max,scope=flowgent-runtime,ignore-error=true
+      - name: Promote and verify both image indexes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DIRTY_TAG: ${{ needs.prepare.outputs.dirty_tag }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUBLISHED: ${{ needs.prepare.outputs.published }}
+          RELEASE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          for image in flowgent flowgent-web; do
+            repository="ghcr.io/flowgent-labs/${image}"
+            if [[ "${PUBLISHED}" != true ]]; then
+              docker buildx imagetools inspect "${repository}:${DIRTY_TAG}" --raw > /tmp/source.json
+              jq -e --arg revision "${HEAD_SHA}" --arg version "${DIRTY_TAG}" \
+                '.annotations["org.opencontainers.image.revision"] == $revision and
+                 .annotations["org.opencontainers.image.version"] == $version' /tmp/source.json
+              # Give the release a distinct index so deleting its dirty GHCR version
+              # cannot delete formal tags. All tested platform manifests are reused.
+              docker buildx imagetools create \
+                --annotation "index:org.opencontainers.image.version=${VERSION}" \
+                --annotation "index:org.opencontainers.image.revision=${RELEASE_SHA}" \
+                --tag "${repository}:${VERSION}" --tag "${repository}:latest" \
+                "${repository}:${DIRTY_TAG}"
+            fi
+            docker buildx imagetools inspect "${repository}:${VERSION}" --raw > /tmp/release.json
+            jq -e --arg revision "${RELEASE_SHA}" --arg version "${VERSION}" \
+              '.annotations["org.opencontainers.image.revision"] == $revision and
+               .annotations["org.opencontainers.image.version"] == $version and
+               ([.manifests[].platform | select(.os == "linux") | .architecture] | contains(["amd64", "arm64"]))' \
+              /tmp/release.json
+            if [[ "${PUBLISHED}" != true ]]; then
+              diff <(jq -S '.manifests | sort_by(.digest)' /tmp/source.json) \
+                   <(jq -S '.manifests | sort_by(.digest)' /tmp/release.json)
+              ! cmp -s /tmp/source.json /tmp/release.json
+            fi
+          done
 
-      - name: Build and publish web image
-        uses: docker/build-push-action@v6
-        with:
-          context: web
-          file: deploy/docker/Dockerfile.web
-          push: true
-          platforms: linux/amd64,linux/arm64
-          labels: |
-            org.opencontainers.image.revision=${{ github.event.pull_request.merge_commit_sha }}
-            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
-          tags: |
-            ghcr.io/flowgent-labs/flowgent-web:${{ needs.prepare.outputs.version }}
-            ghcr.io/flowgent-labs/flowgent-web:latest
-          cache-from: type=gha,scope=flowgent-web
-          cache-to: type=gha,mode=max,scope=flowgent-web,ignore-error=true
-
-      - name: Install Helm
-        uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v4
         with:
           version: v3.17.0
 
-      - name: Package, publish, and pull-verify chart
+      - name: Promote and pull-verify the tested chart
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIRTY_CHART_VERSION: ${{ needs.prepare.outputs.dirty_chart_version }}
+          PUBLISHED: ${{ needs.prepare.outputs.published }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "${GH_TOKEN}" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          echo "${GH_TOKEN}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           mkdir -p dist verify
-          helm dependency list deploy/helm/flowgent
-          helm lint deploy/helm/flowgent
-          helm package deploy/helm/flowgent --destination dist --version "${VERSION}" --app-version "${VERSION}"
-          helm push "dist/flowgent-${VERSION}.tgz" oci://ghcr.io/flowgent-labs/charts
-          helm pull oci://ghcr.io/flowgent-labs/charts/flowgent --version "${VERSION}" --destination verify
-          helm show chart "verify/flowgent-${VERSION}.tgz" >/dev/null
+          if [[ "${PUBLISHED}" != true ]]; then
+            helm pull oci://ghcr.io/flowgent-labs/flowgent-charts --version "${DIRTY_CHART_VERSION}" --untar --untardir /tmp/tested-chart
+            helm package /tmp/tested-chart/flowgent-charts --destination dist --version "${VERSION}" --app-version "${VERSION}"
+            helm push "dist/flowgent-charts-${VERSION}.tgz" oci://ghcr.io/flowgent-labs
+          else
+            helm pull oci://ghcr.io/flowgent-labs/flowgent-charts --version "${VERSION}" --destination dist
+          fi
+          helm pull oci://ghcr.io/flowgent-labs/flowgent-charts --version "${VERSION}" --destination verify
+          cmp "dist/flowgent-charts-${VERSION}.tgz" "verify/flowgent-charts-${VERSION}.tgz"
+          test "$(helm show chart "verify/flowgent-charts-${VERSION}.tgz" | awk '/^appVersion:/ { gsub(/"/, "", $2); print $2 }')" = "${VERSION}"
+
+      - name: Tag release commit
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            test "$(git rev-parse "${TAG}^{commit}")" = "${RELEASE_SHA}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" "${RELEASE_SHA}" -m "Release ${TAG}"
+          git push origin "${TAG}"
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           generate_release_notes: true
-          files: dist/flowgent-${{ needs.prepare.outputs.version }}.tgz
+          files: dist/flowgent-charts-${{ needs.prepare.outputs.version }}.tgz
 
   cleanup-dirty-images:
-    name: Clean merged PR dirty images
+    name: Clean merged PR dirty artifacts
     needs: publish
-    if: ${{ always() && needs.publish.result == 'success' }}
-    continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -190,17 +203,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
-
-      - name: Delete all dirty images produced by this PR
-        continue-on-error: true
+      - name: Delete this PR's dirty images and charts
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           .github/scripts/cleanup-ghcr-dirty-images.sh \
-            "${GITHUB_REPOSITORY}" \
-            "${{ github.event.pull_request.number }}" \
-            "${GITHUB_REPOSITORY_OWNER}" \
-            flowgent flowgent-web
+            "${GITHUB_REPOSITORY}" "${PR_NUMBER}" "${GITHUB_REPOSITORY_OWNER}" \
+            flowgent flowgent-web flowgent-charts
 
   comment-final:
     name: Report release result
@@ -214,7 +224,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: .github/scripts
-
       - name: Update release comment
         env:
           GH_TOKEN: ${{ github.token }}
@@ -224,7 +233,7 @@ jobs:
           FLOWGENT_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           FLOWGENT_PREPARE_RESULT: ${{ needs.prepare.result }}
           FLOWGENT_RELEASE_RESULT: ${{ needs.publish.result }}
-          FLOWGENT_SHOULD_RELEASE: ${{ needs.prepare.outputs.should_release }}
+          FLOWGENT_CLEANUP_RESULT: ${{ needs.cleanup-dirty-images.result }}
           FLOWGENT_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           FLOWGENT_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |

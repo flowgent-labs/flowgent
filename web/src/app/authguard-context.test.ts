@@ -12,7 +12,7 @@ describe('AuthGuard UI context', () => {
           },
         },
         {
-          application: {
+          bizApp: {
             displayName: 'Security Autonomy Fixer',
             logo: '/auth/assets/themes/custom/flowgent.svg',
           },

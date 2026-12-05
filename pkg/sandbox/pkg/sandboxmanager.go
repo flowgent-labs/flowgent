@@ -404,6 +404,15 @@ func (w *FlowgentSandboxManager) executeInProcess(ctx context.Context, scriptPat
 		wrapped.Stdout = cmd.Stdout
 		wrapped.Stderr = cmd.Stderr
 		wrapped.ExtraFiles = cmd.ExtraFiles
+		wrapped.Cancel = func() error {
+			if wrapped.Process == nil {
+				return os.ErrProcessDone
+			}
+			if err := syscall.Kill(-wrapped.Process.Pid, syscall.SIGKILL); err != syscall.ESRCH {
+				return err
+			}
+			return os.ErrProcessDone
+		}
 		cmd = wrapped
 	}
 

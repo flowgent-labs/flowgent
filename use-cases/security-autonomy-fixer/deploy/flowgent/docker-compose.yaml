@@ -172,7 +172,7 @@ services:
     ports: !override
     - 127.0.0.1:${FLOWGENT_E2E_GATEWAY_PORT:-18089}:8080
     volumes:
-    - ${FLOWGENT_E2E_CASE_DIR}/deploy/flowgent/config/envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    - ${FLOWGENT_E2E_CASE_DIR}/reports/.state/docker/envoy.yaml:/etc/envoy/envoy.yaml:ro
     depends_on:
       authguard-authn:
         condition: service_started

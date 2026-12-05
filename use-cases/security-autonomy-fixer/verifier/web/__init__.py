@@ -177,9 +177,10 @@ class BrowserConsoleVerifier:
         expect(
             page.get_by_role("heading", name=f"Sign in to {APPLICATION_DISPLAY_NAME}")
         ).to_be_visible()
-        session_after = page.evaluate(
-            "async () => (await fetch('/auth/session')).status"
-        )
+        # The login page may still finish its native OIDC navigation. Inspect
+        # the same browser context's cookies through the Gateway without
+        # evaluating JavaScript in a document that is being replaced.
+        session_after = page.request.get(f"{self.origin}/auth/session").status
         if session_after != 401:
             raise RuntimeError(
                 f"AuthGuard retained the session after Flowgent sign-out: HTTP {session_after}"
