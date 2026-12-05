@@ -43,6 +43,11 @@ dedicated Gateway controller name, and special ports. Flowgent and AuthGuard use
 `e2e_flowgent` and `e2e_flowgent_authguard`, so AuthGuard's adjacent default
 E2E can run concurrently without sharing application state.
 
+The lightweight E2E runtime uses 128 MiB for application JobManagers and
+256 MiB for TaskManagers and Sandboxes, including the idle session workers.
+This bounds reservations on the shared 8-GiB development node without changing
+the product's deployment defaults.
+
 The retained human-acceptance origin is `https://flowgent.wl4g.com`. The E2E
 Gateway and AuthGuard Application use that real host by default; override it
 only with `FLOWGENT_E2E_APPLICATION_HOST`. Run the runner without

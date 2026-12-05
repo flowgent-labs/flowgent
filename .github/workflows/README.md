@@ -47,7 +47,7 @@ locally verified default VM, to keep cluster APIs reproducible.
 SonarQube Compose startup first starts PostgreSQL, SonarQube
 and its credential initializer, generates a real API token, then starts MCP.
 The interpolation placeholder is never used to start the MCP service.
-Both E2E backends consume the published AuthGuard 2.3.5 runtime and Web images,
+Both E2E backends consume the published AuthGuard 2.3.7 runtime and Web images,
 matching the locked `authguard-charts` dependency. Kubernetes
 persistence is owned by the verifier's pgvector StatefulSet; CI does not start a
 second, unused PostgreSQL container. Failed storage startup captures pod, PVC,

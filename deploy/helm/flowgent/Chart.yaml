@@ -17,6 +17,6 @@ maintainers:
 dependencies:
   - name: authguard-charts
     alias: authguard-middleware
-    version: 2.3.5
+    version: 2.3.7
     repository: oci://ghcr.io/wl4g
     condition: authguard-middleware.enabled

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import threading
 import time
 import uuid
 
@@ -26,6 +27,41 @@ RECEIVER = "mock-notification"
 
 class E2ES22NotifierVerifier(BaseVerifier):
     """Class-owned operations for s22 notifier."""
+
+    @staticmethod
+    def _result_listener(topic, on_message):
+        try:
+            import paho.mqtt.client as mqtt
+        except ImportError as exc:
+            raise AssertionError(
+                "paho-mqtt is required for real notification E2E"
+            ) from exc
+
+        subscribed = threading.Event()
+        subscription_mid = None
+
+        def on_connect(client, _userdata, _flags, reason_code, _properties):
+            nonlocal subscription_mid
+            if reason_code == 0:
+                _, subscription_mid = client.subscribe(topic, qos=1)
+
+        def on_subscribe(_client, _userdata, mid, reason_codes, _properties):
+            if mid == subscription_mid and len(reason_codes) == 1 and not any(
+                getattr(code, "is_failure", False) for code in reason_codes
+            ):
+                subscribed.set()
+
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        client.on_message = on_message
+        client.on_connect = on_connect
+        client.on_subscribe = on_subscribe
+        client.connect(EMQX, EMQX_PORT, 10)
+        client.loop_start()
+        if not subscribed.wait(10):
+            client.loop_stop()
+            client.disconnect()
+            raise AssertionError("Notifier result subscription was not acknowledged")
+        return client
 
     @staticmethod
     def _decode_delivery(payload):
@@ -116,13 +152,6 @@ class E2ES22NotifierVerifier(BaseVerifier):
             conn.close()
         print("  ✓ DB contains a versioned authenticated ciphertext envelope")
 
-        try:
-            import paho.mqtt.client as mqtt
-        except ImportError as exc:
-            raise AssertionError(
-                "paho-mqtt is required for real notification E2E"
-            ) from exc
-
         delivery_id = str(uuid.uuid4())
         result_topic = f"flowgent/v1/{NAMESPACE}/agent-graphs/notification-test/graph-runs/{delivery_id}/notify/result"
         received = []
@@ -137,11 +166,7 @@ class E2ES22NotifierVerifier(BaseVerifier):
             ) as exc:  # keep a diagnostic without printing payload/secrets
                 received.append({"status": "DECODE_FAILED", "error": str(exc)})
 
-        mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-        mqtt_client.on_message = on_message
-        mqtt_client.connect(EMQX, EMQX_PORT, 10)
-        mqtt_client.subscribe(result_topic, qos=1)
-        mqtt_client.loop_start()
+        mqtt_client = E2ES22NotifierVerifier._result_listener(result_topic, on_message)
         try:
             response = session.post(
                 f"{API}/api/v1/{NAMESPACE}/notifications/test",

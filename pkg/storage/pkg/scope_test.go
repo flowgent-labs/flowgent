@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	guardmodel "authguard/adapters/golang/model"
+	guardmodel "authguard/sdk/golang/pkg/sdk/authz/model"
 )
 
 func TestFlowgentSqlScopeEmbedsOfficialSDKScope(t *testing.T) {

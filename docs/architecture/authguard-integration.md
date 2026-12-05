@@ -4,8 +4,9 @@ Flowgent does not implement authentication, identity federation, sessions,
 roles, policies, API keys, or authorization decisions. Those responsibilities
 belong to AuthGuard and its Envoy Gateway integration.
 
-The Flowgent API uses the official AuthGuard Go adapter SDK to verify the signed
-access context delivered by the gateway and calls `CurrentScopeForAction` for
+The Flowgent API uses the official `authguard/sdk/golang` module, pinned to the
+2.3.7 source commit `8cbce778d9a0`. `AuthguardAuthzClient` supplies the access filter
+for the gateway's signed context. Flowgent calls `CurrentScopeForAction` for
 the HTTP operation, preventing a READ context from being reused for an update
 or delete. The adapter compiles AuthGuard grants
 for `urn:iam:prod:flowgent:global:<tenant>:namespace/<namespace>/**` into a
@@ -41,7 +42,7 @@ policies, and audit decisions are configured and operated in AuthGuard. The
 Flowgent Helm chart only controls whether the AuthGuard dependency is deployed
 and supplies the adapter resource mapping and SDK signing-key environment.
 
-The locked middleware dependency is `authguard-charts` 2.3.5 from
+The locked middleware dependency is `authguard-charts` 2.3.7 from
 `oci://ghcr.io/wl4g`. Metadata uses the v2 `bizApp`, `federation`, and typed
 `standalone` capabilities. User ceremonies establish an AS session; business
 tokens and the canonical browser cookie are issued only through native
@@ -63,9 +64,9 @@ bundle or browser storage. The account-security page uses the user's session.
 
 
 The OCI chart manifest is
-`sha256:bda54ce70af4810228a84558416fb3c63a74f5782116d15378978a228adb93a0`;
+`sha256:4cc812ef105f7f5220b55f53dd9668996c5390fce457325ded5a00a8d2a27da9`;
 the vendored tgz SHA-256 is
-`f5c2d483e03fde537ba2ed58e631a237ddc7877fb5507016faa149ddde8ab8fb`, matching
-the upstream v2.3.5 GitHub Release asset.
+`d47682652c94dd1d5ad63edd880a9fbce758c43fb0f74d5ed009a99574b25895`, matching
+the upstream v2.3.7 GitHub Release asset.
 
 [中文](authguard-integration_ZH.md)

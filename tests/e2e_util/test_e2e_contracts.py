@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import importlib
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -125,6 +127,48 @@ class NativeCorePlatformTests(unittest.TestCase):
 
 
 class RuntimeDetectionTests(unittest.TestCase):
+    def test_notifier_listener_waits_for_its_successful_subscription_ack(self):
+        from verifier.core.s22_notifier import E2ES22NotifierVerifier
+
+        started = threading.Event()
+        finished = threading.Event()
+        returned = []
+        errors = []
+        client = SimpleNamespace(
+            connect=lambda *args: None,
+            subscribe=lambda *args, **kwargs: (0, 19),
+            loop_stop=lambda: None,
+            disconnect=lambda: None,
+        )
+
+        def loop_start():
+            client.on_connect(client, None, None, 0, None)
+            started.set()
+
+        def listen():
+            try:
+                returned.append(E2ES22NotifierVerifier._result_listener("results", lambda *args: None))
+            except Exception as error:
+                errors.append(error)
+            finally:
+                finished.set()
+
+        client.loop_start = loop_start
+        with patch("paho.mqtt.client.Client", return_value=client):
+            worker = threading.Thread(target=listen, daemon=True)
+            worker.start()
+            self.assertTrue(started.wait(1))
+            self.assertFalse(finished.wait(0.02))
+            client.on_subscribe(client, None, 20, [SimpleNamespace(is_failure=False)], None)
+            self.assertFalse(finished.wait(0.02))
+            client.on_subscribe(client, None, 19, [SimpleNamespace(is_failure=True)], None)
+            self.assertFalse(finished.wait(0.02))
+            client.on_subscribe(client, None, 19, [SimpleNamespace(is_failure=False)], None)
+            self.assertTrue(finished.wait(1))
+            worker.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(returned, [client])
+
     def test_worker_provider_registry_reloads_after_metadata_import(self):
         kube = importlib.import_module("verifier.infra._kubernetes")
         deployment = object.__new__(kube.FlowgentKubernetesDeployment)
@@ -890,6 +934,60 @@ class VerticalScenarioContractTests(unittest.TestCase):
             )
         with self.assertRaisesRegex(ValueError, "latest-task fallback"):
             Scanner.wait({"job_id": "missing-exact-job"})
+
+    def test_scanner_retries_interrupted_source_without_publishing_partial_bytes(self):
+        from http.client import IncompleteRead
+
+        module = importlib.import_module("deploy.sonar-scanner-service.source.server")
+
+        class Interrupted(io.BytesIO):
+            def read(self, size=-1):
+                if self.tell() == 0:
+                    return super().read(3)
+                raise IncompleteRead(b"", 5)
+
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "commit.tar.gz"
+            temporary = Path(directory) / "commit.partial"
+            expected = b"complete source archive"
+            job = {}
+
+            def open_source(url, timeout):
+                self.assertFalse(archive.exists())
+                return Interrupted(b"bad") if opener.call_count == 1 else io.BytesIO(expected)
+
+            with patch.object(module.request, "urlopen", side_effect=open_source) as opener:
+                module.Scanner._download_source("https://codeload.github.com/source", archive, temporary, job)
+            self.assertEqual(opener.call_count, 2)
+            self.assertEqual(opener.call_args_list[0], opener.call_args_list[1])
+            self.assertEqual(archive.read_bytes(), expected)
+            self.assertFalse(temporary.exists())
+            self.assertEqual(job["downloaded_bytes"], len(expected))
+
+    def test_scanner_source_retry_is_bounded(self):
+        from http.client import IncompleteRead
+
+        module = importlib.import_module("deploy.sonar-scanner-service.source.server")
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "commit.tar.gz"
+            with patch.object(module.request, "urlopen", side_effect=IncompleteRead(b"", 5)) as opener:
+                with self.assertRaises(IncompleteRead):
+                    module.Scanner._download_source("https://codeload.github.com/source", archive, Path(directory) / "commit.partial", {})
+            self.assertEqual(opener.call_count, 2)
+            self.assertFalse(archive.exists())
+
+    def test_scanner_does_not_retry_an_http_permission_failure(self):
+        from urllib.error import HTTPError
+
+        module = importlib.import_module("deploy.sonar-scanner-service.source.server")
+        url = "https://codeload.github.com/source"
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "commit.tar.gz"
+            with patch.object(module.request, "urlopen", side_effect=HTTPError(url, 403, "forbidden", None, None)) as opener:
+                with self.assertRaises(HTTPError):
+                    module.Scanner._download_source(url, archive, Path(directory) / "commit.partial", {})
+            opener.assert_called_once()
+            self.assertFalse(archive.exists())
 
     def test_plan_log_correlation_accepts_actual_go_text_and_json_formats(self):
         from verifier.otel.s52_logs import E2ES52LogsVerifier

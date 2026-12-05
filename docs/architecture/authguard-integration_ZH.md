@@ -3,7 +3,8 @@
 Flowgent 不再实现认证、身份联邦、Session、Role、Policy、API Key 或授权决策；这些
 职责全部归 AuthGuard 及其 Envoy Gateway 集成所有。
 
-Flowgent API 仅使用官方 AuthGuard Go adapters SDK 校验网关注入的签名访问上下文，
+Flowgent API 使用官方 `authguard/sdk/golang` 模块，锁定到 2.3.7 对应的源码提交
+`8cbce778d9a0`，由 `AuthguardAuthzClient` 提供网关注入签名访问上下文的校验过滤器，
 并按 HTTP 动作调用 `CurrentScopeForAction`，防止 READ 上下文被复用于 UPDATE/DELETE。
 Adapter 把
 `urn:iam:prod:flowgent:global:<tenant>:namespace/<namespace>/**` Grant 编译为
@@ -31,7 +32,7 @@ LDAP Discovery、GitHub Login、Hosted Login、Principal 生命周期、Role、P
 授权审计均在 AuthGuard 中配置和运维。Flowgent Helm Chart 只负责是否部署 AuthGuard
 依赖，并提供 Adapter Resource Mapping 与 SDK 验签密钥环境变量。
 
-当前锁定的中间件是 `oci://ghcr.io/wl4g` 下的 `authguard-charts` 2.3.5。
+当前锁定的中间件是 `oci://ghcr.io/wl4g` 下的 `authguard-charts` 2.3.7。
 元数据采用 v2 的 `bizApp`、`federation` 和结构化 `standalone` 能力字段。
 用户认证仪式只建立 AS Session；业务 Token 与浏览器 Cookie 统一通过原生
 Authorization Code + S256 PKCE 签发。本地 E2E 在 localhost Gateway 同源注册
@@ -48,9 +49,9 @@ React 宿主按需从同源 `/auth/assets/authguard-remoteEntry.js` 加载 ESM R
 
 
 OCI Chart Manifest 摘要为
-`sha256:bda54ce70af4810228a84558416fb3c63a74f5782116d15378978a228adb93a0`；
+`sha256:4cc812ef105f7f5220b55f53dd9668996c5390fce457325ded5a00a8d2a27da9`；
 入库 tgz 的 SHA-256 为
-`f5c2d483e03fde537ba2ed58e631a237ddc7877fb5507016faa149ddde8ab8fb`，与上游
-v2.3.5 GitHub Release 附件一致。
+`d47682652c94dd1d5ad63edd880a9fbce758c43fb0f74d5ed009a99574b25895`，与上游
+v2.3.7 GitHub Release 附件一致。
 
 [English](authguard-integration.md)

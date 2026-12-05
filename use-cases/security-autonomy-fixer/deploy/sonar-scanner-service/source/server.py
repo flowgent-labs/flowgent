@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import uuid
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import error, parse, request
@@ -23,6 +24,31 @@ class Scanner:
     jobs: dict[str, dict] = {}
     lock = threading.Lock()
     worker = threading.Semaphore(1)
+
+    @staticmethod
+    def _download_source(url: str, archive: Path, temporary: Path, job: dict) -> None:
+        for attempt in range(2):
+            job["download_attempt"] = attempt + 1
+            job["downloaded_bytes"] = 0
+            try:
+                with (
+                    request.urlopen(url, timeout=60) as response,
+                    temporary.open("wb") as destination,
+                ):
+                    count = 0
+                    while block := response.read(262144):
+                        count += len(block)
+                        if count > 128 * 1024 * 1024:
+                            raise ValueError("Source archive exceeds the fixture's size limit")
+                        destination.write(block)
+                        job["downloaded_bytes"] = count
+                os.replace(temporary, archive)
+                return
+            except error.HTTPError:
+                raise
+            except (IncompleteRead, error.URLError, TimeoutError, ConnectionError):
+                if attempt == 1:
+                    raise
 
     @staticmethod
     def api(path: str, data: dict | None = None) -> dict:
@@ -144,20 +170,7 @@ class Scanner:
                     url = f"https://codeload.github.com/{owner}/{job['repo']}/tar.gz/{commit}"
                     if not archive.is_file():
                         temporary = cache / (commit + "." + identifier + ".partial")
-                        with (
-                            request.urlopen(url, timeout=60) as response,
-                            temporary.open("wb") as destination,
-                        ):
-                            count = 0
-                            while block := response.read(262144):
-                                count += len(block)
-                                if count > 128 * 1024 * 1024:
-                                    raise ValueError(
-                                        "Source archive exceeds the fixture's size limit"
-                                    )
-                                destination.write(block)
-                                job["downloaded_bytes"] = count
-                        os.replace(temporary, archive)
+                        cls._download_source(url, archive, temporary, job)
                     job["downloaded_bytes"] = archive.stat().st_size
                     extracted = directory / "extracted"
                     with tarfile.open(archive) as source:

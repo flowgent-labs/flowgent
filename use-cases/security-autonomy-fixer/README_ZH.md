@@ -34,6 +34,9 @@ Gateway controllerName 和特殊端口，
 Flowgent/AuthGuard 数据分别使用 `e2e_flowgent` 与
 `e2e_flowgent_authguard` schema，不会清理、读取或接管隔壁 AuthGuard 默认 E2E。
 
+轻量 E2E 的应用级 JobManager 使用 128 MiB，TaskManager 和 Sandbox 使用
+256 MiB（含驻留会话工作负载），以控制共享 8 GiB 开发节点的资源预留；正式部署默认值不变。
+
 保留给人工验收的正式同源入口为 `https://flowgent.wl4g.com`。E2E Gateway 与
 AuthGuard Application 默认直接使用该真实域名；仅在其他指定环境中才通过
 `FLOWGENT_E2E_APPLICATION_HOST` 覆盖。运行时不要传 `--clean-after-run`，即可保留

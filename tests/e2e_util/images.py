@@ -56,12 +56,12 @@ class E2EImagesDefinitions:
             MIRROR + "rancher_mirrored-library-busybox:1.37.0",
         ),
         "authguard": (
-            "ghcr.io/wl4g/authguard:2.3.5",
-            MIRROR + "ghcr.io_wl4g_authguard:2.3.5",
+            "ghcr.io/wl4g/authguard:2.3.7",
+            MIRROR + "ghcr.io_wl4g_authguard:2.3.7",
         ),
         "authguard-web": (
-            "ghcr.io/wl4g/authguard-web:2.3.5",
-            MIRROR + "ghcr.io_wl4g_authguard-web:2.3.5",
+            "ghcr.io/wl4g/authguard-web:2.3.7",
+            MIRROR + "ghcr.io_wl4g_authguard-web:2.3.7",
         ),
         "envoy-gateway": (
             "docker.io/envoyproxy/gateway:v1.9.0",
@@ -123,8 +123,8 @@ class E2EImagesDefinitions:
     LOCAL_IMAGES = {
         "flowgent": "localhost/flowgent:latest",
         "flowgent-web": "localhost/flowgent-web:latest",
-        "authguard-local": "localhost/e2e-flowgent-authguard:2.3.5",
-        "authguard-web-local": "localhost/e2e-flowgent-authguard-web:2.3.5",
+        "authguard-local": "localhost/e2e-flowgent-authguard:2.3.7",
+        "authguard-web-local": "localhost/e2e-flowgent-authguard-web:2.3.7",
         "autotest-github": "localhost/e2e-autotest-github:dev",
         "autotest-sonarqube-mcp": "localhost/e2e-autotest-sonarqube-mcp:dev",
     }
