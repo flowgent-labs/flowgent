@@ -9,10 +9,11 @@ import (
 	"net/http"
 	"strings"
 
-	guardaccess "authguard/adapters/golang/access"
-	guardfilter "authguard/adapters/golang/filter"
-	guardmodel "authguard/adapters/golang/model"
-	guardutil "authguard/adapters/golang/util"
+	guardauthz "authguard/sdk/golang/pkg/sdk/authz"
+	guardaccess "authguard/sdk/golang/pkg/sdk/authz/access"
+	guardfilter "authguard/sdk/golang/pkg/sdk/authz/filter"
+	guardmodel "authguard/sdk/golang/pkg/sdk/authz/model"
+	guardutil "authguard/sdk/golang/pkg/sdk/authz/util"
 
 	"github.com/flowgent-labs/flowgent/config/pkg/config"
 	"github.com/flowgent-labs/flowgent/storage/pkg"
@@ -52,7 +53,7 @@ func NewAdapter(cfg config.AuthGuardAdapterConfig) (*Adapter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("configure AuthGuard access-context resolver: %w", err)
 	}
-	adapter.filter = guardfilter.NewAccessFilter(resolver)
+	adapter.filter = guardauthz.NewAuthguardAuthzClient(resolver).ForAccessFilter()
 	adapter.mapping = guardmodel.ResourceSQLMapping{
 		Partition: guardmodel.ConstSegment(partition),
 		Service:   guardmodel.ConstSegment(service),

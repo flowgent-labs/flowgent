@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	guardmodel "authguard/adapters/golang/model"
-	guardutil "authguard/adapters/golang/util"
+	guardmodel "authguard/sdk/golang/pkg/sdk/authz/model"
+	guardutil "authguard/sdk/golang/pkg/sdk/authz/util"
 
 	"github.com/flowgent-labs/flowgent/config/pkg/config"
 	"github.com/flowgent-labs/flowgent/model/pkg/entities"

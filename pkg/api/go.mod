@@ -3,7 +3,7 @@ module github.com/flowgent-labs/flowgent/api
 go 1.26.0
 
 require (
-	authguard/adapters/golang v0.0.0
+	authguard/sdk/golang v0.0.0
 	cloud.google.com/go/storage v1.56.3
 	github.com/aws/aws-sdk-go-v2 v1.43.5
 	github.com/aws/aws-sdk-go-v2/config v1.32.36
@@ -59,7 +59,7 @@ require (
 )
 
 replace (
-	authguard/adapters/golang => github.com/wl4g/authguard/src/adapters/golang v0.0.0-20260919033855-d0022086809a
+	authguard/sdk/golang => github.com/wl4g/authguard/src/sdk/golang v0.0.0-20261205030209-8cbce778d9a0
 	github.com/flowgent-labs/flowgent/common => ../common
 	github.com/flowgent-labs/flowgent/model => ../model
 	github.com/flowgent-labs/flowgent/storage => ../storage

@@ -3,7 +3,7 @@ module github.com/flowgent-labs/flowgent/cmd
 go 1.26.0
 
 require (
-	authguard/adapters/golang v0.0.0
+	authguard/sdk/golang v0.0.0
 	github.com/a2aproject/a2a-go v0.3.15
 	github.com/eclipse/paho.mqtt.golang v1.5.1
 	github.com/flowgent-labs/flowgent/a2a v0.0.0
@@ -132,7 +132,7 @@ require (
 )
 
 replace (
-	authguard/adapters/golang => github.com/wl4g/authguard/src/adapters/golang v0.0.0-20260919033855-d0022086809a
+	authguard/sdk/golang => github.com/wl4g/authguard/src/sdk/golang v0.0.0-20261205030209-8cbce778d9a0
 	github.com/flowgent-labs/flowgent/a2a => ../a2a
 	github.com/flowgent-labs/flowgent/api => ../api
 	github.com/flowgent-labs/flowgent/cache => ../cache

@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	guardmodel "authguard/adapters/golang/model"
+	guardmodel "authguard/sdk/golang/pkg/sdk/authz/model"
 )
 
 var ErrFlowgentSqlScopeDenied = errors.New("row is outside the Flowgent authorization scope")

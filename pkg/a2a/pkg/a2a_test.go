@@ -10,8 +10,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	guardaccess "authguard/adapters/golang/access"
-	guardmodel "authguard/adapters/golang/model"
+	guardaccess "authguard/sdk/golang/pkg/sdk/authz/access"
+	guardmodel "authguard/sdk/golang/pkg/sdk/authz/model"
 	protocol "github.com/a2aproject/a2a-go/a2a"
 	"github.com/flowgent-labs/flowgent/config/pkg/config"
 	"github.com/flowgent-labs/flowgent/model/pkg/entities"
