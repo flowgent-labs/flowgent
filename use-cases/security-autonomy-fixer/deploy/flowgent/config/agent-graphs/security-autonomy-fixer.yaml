@@ -13,13 +13,13 @@ data:
   resources:
     jobmanager:
       cpu: 50m
-      memory: 512Mi
+      memory: 128Mi
     taskmanager:
       cpu: 50m
-      memory: 512Mi
+      memory: 256Mi
     sandbox:
       cpu: 50m
-      memory: 512Mi
+      memory: 256Mi
   description: |
     SonarQube-only developer remediation agentgraph for security vulnerabilities:
 
