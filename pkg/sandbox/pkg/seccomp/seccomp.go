@@ -47,13 +47,13 @@ func BuildFilter(policy *model.NetworkPolicy) (*Filter, error) {
 	switch mode {
 	case "none":
 	case "allowlist":
-		list, err := resolveEntries(policy.Allowed)
+		list, err := resolveEntries(policy.Allowed, true)
 		if err != nil {
 			return nil, err
 		}
 		f.allowlist = list
 	case "denylist":
-		list, err := resolveEntries(policy.Denied)
+		list, err := resolveEntries(policy.Denied, false)
 		if err != nil {
 			return nil, err
 		}
@@ -137,7 +137,7 @@ func buildSockFprog(mode string) unix.SockFprog {
 	return unix.SockFprog{Len: uint16(len(prog)), Filter: &prog[0]}
 }
 
-func resolveEntries(entries []string) ([]ipPort, error) {
+func resolveEntries(entries []string, skipUnresolvable bool) ([]ipPort, error) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
@@ -153,6 +153,11 @@ func resolveEntries(entries []string) ([]ipPort, error) {
 		}
 		ips, err := net.LookupIP(host)
 		if err != nil {
+			if skipUnresolvable {
+				// A proxied target hostname is not resolved on the sandbox DNS
+				// path; omitting it keeps the allowlist fail-closed.
+				continue
+			}
 			return nil, fmt.Errorf("seccomp: resolve %q: %w", host, err)
 		}
 		for _, ip := range ips {

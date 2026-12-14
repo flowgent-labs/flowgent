@@ -90,12 +90,15 @@ services:
       replicas: ${ENVOY_ENABLED:-1}
     restart: unless-stopped
   authguard-authn:
-    image: ${AUTHGUARD_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard:2.3.7}
+    image: ${AUTHGUARD_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard:4.0.2}
     command:
     - --config
     - /etc/authguard/authguard.yaml
     - authn
+    environment:
+      AG_RUNTIME_CONFIG_ENV_FILE: /run/secret/authguard/authn.env
     volumes:
+    - ${AUTHGUARD_AUTHN_ENV:-./config/authn.env}:/run/secret/authguard/authn.env:ro
     - ${AUTHGUARD_CONFIG:-./config/authguard.yaml}:/etc/authguard/authguard.yaml:ro
     ports:
     - 127.0.0.1:${AUTHN_PORT:-18082}:8082
@@ -105,12 +108,15 @@ services:
       replicas: ${AUTHGUARD_ENABLED:-0}
     restart: unless-stopped
   authguard-authz:
-    image: ${AUTHGUARD_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard:2.3.7}
+    image: ${AUTHGUARD_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard:4.0.2}
     command:
     - --config
     - /etc/authguard/authguard.yaml
     - authz
+    environment:
+      AG_RUNTIME_CONFIG_ENV_FILE: /run/secret/authguard/authz.env
     volumes:
+    - ${AUTHGUARD_AUTHZ_ENV:-./config/authz.env}:/run/secret/authguard/authz.env:ro
     - ${AUTHGUARD_CONFIG:-./config/authguard.yaml}:/etc/authguard/authguard.yaml:ro
     ports:
     - 127.0.0.1:${AUTHZ_API_PORT:-19090}:9090
@@ -120,8 +126,9 @@ services:
       replicas: ${AUTHGUARD_ENABLED:-0}
     restart: unless-stopped
   authguard-web:
-    image: ${AUTHGUARD_WEB_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard-web:2.3.7}
+    image: ${AUTHGUARD_WEB_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard-web:4.0.2}
     volumes:
+    - ${AUTHGUARD_WEB_TLS_DIR:-./certs/authguard-web}:/etc/authguard/tls:ro
     - ${FLOWGENT_REPO_DIR:-../..}/deploy/helm/flowgent/files/authguard-theme:/usr/share/nginx/html/assets/themes/custom:ro
     platform: ${FLOWGENT_PLATFORM:-linux/amd64}
     deploy:

@@ -44,7 +44,7 @@ AuthGuard Application 默认直接使用该真实域名；仅在其他指定环�
 反代只能进入受保护的 Flowgent listener，匿名请求会 fail-closed。保留的独立验收
 账号保存在 `e2e-flowgent-authguard-system` 的 Kubernetes Secret
 `acceptance-credentials` 中（运行日志不会
-打印密码）；该密码验收账号特意关闭 TOTP。
+打印密码）。账号经管理员邀请、设置密码与强制 TOTP 绑定完成激活。
 
 可复制执行的人工验收步骤见
 [`MANUAL_ACCEPTANCE.md`](MANUAL_ACCEPTANCE.md)。验收完成后执行
@@ -52,11 +52,10 @@ AuthGuard Application 默认直接使用该真实域名；仅在其他指定环�
 删除，仅在有界超时后对本 E2E 拥有的对象移除 finalizer，并最终确认 release、
 namespace、Pod、PV 和集群级 E2E 资源均已消失。
 
-AuthGuard 的 `authn.totp.enabled` 会启用 TOTP 注册/校验能力，并在 Application
-metadata 中发布 `standalone.password.totp.enabled=true`，Hosted Login 据此显示验证码输入框；但该开关
-本身不会强制每个密码身份都输入 TOTP。只有某个身份已经注册且存在未撤销的 TOTP
-credential 时，服务端才会要求并校验验证码。本验收环境将其设为 `false`，因此保留账号
-明确采用纯密码登录。
+E2E 启用 `authn.standalone.password.totp.enabled=true`，公共注册保持关闭。登录需提供
+保留的邮箱、密码和已绑定因子的 RFC 6238 验证码。Gateway 与应用后端均验证 TLS；
+隔离 CA 的公钥证书导出到 `reports/transport-ca.pem`。浏览器自动化仅固定已签发 Gateway
+的公钥，协议检查另行验证 CA/SAN 并拒绝明文请求。
 
 同一个入口还提供功能等价的 Docker Compose 部署模式：
 

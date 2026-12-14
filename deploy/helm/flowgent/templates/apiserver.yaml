@@ -46,6 +46,11 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /etc/flowgent
+{{- if .Values.application.tls.enabled }}
+            - name: tls
+              mountPath: /run/secret/flowgent/tls
+              readOnly: true
+{{- end }}
 {{ if or .Values.runtime.secrets.gcp.enabled .Values.runtime.secrets.aws.enabled }}
             {{- include "flowgent.credentialVolumeMounts" . | nindent 12 }}
 {{ end }}
@@ -55,9 +60,15 @@ spec:
             httpGet:
               path: /_/healthz
               port: rest
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.application.tls.enabled }}
             initialDelaySeconds: 10
             periodSeconds: 30
       volumes:
+{{- if .Values.application.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ include "flowgent.fullname" . }}-apiserver-tls
+{{- end }}
         - name: config
           configMap:
             name: {{ include "flowgent.fullname" . }}-config

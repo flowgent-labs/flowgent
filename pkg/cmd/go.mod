@@ -132,7 +132,7 @@ require (
 )
 
 replace (
-	authguard/sdk/golang => github.com/wl4g/authguard/src/sdk/golang v0.0.0-20261205030209-8cbce778d9a0
+	authguard/sdk/golang => github.com/wl4g/authguard/src/sdk/golang v0.0.0-20261211173952-58ab8f4b5d17
 	github.com/flowgent-labs/flowgent/a2a => ../a2a
 	github.com/flowgent-labs/flowgent/api => ../api
 	github.com/flowgent-labs/flowgent/cache => ../cache

@@ -8,6 +8,7 @@ services:
     - /etc/flowgent/e2e.yaml
     environment:
       AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY: ${AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY}
+      AUTHGUARD__SDK__AUTHZ__TOKEN_PUBLIC_KEY_BASE64: ${AUTHGUARD_TOKEN_PUBLIC_KEY_BASE64}
       FLOWGENT_NOTIFICATION_KEY_V1: ${FLOWGENT_NOTIFICATION_KEY_V1}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY_FLOWGENT:-}
       DEEPSEEK_API_KEY_FLOWGENT: ${DEEPSEEK_API_KEY_FLOWGENT:-}
@@ -26,6 +27,7 @@ services:
     volumes:
     - ${FLOWGENT_E2E_CASE_DIR}/reports/.state/docker/flowgent.yaml:/etc/flowgent/e2e.yaml:ro
     - ${FLOWGENT_E2E_CASE_DIR}/deploy/flowgent/config:/e2e/config:ro
+    - ${FLOWGENT_E2E_CASE_DIR}/reports/.state/docker/tls/flowgent:/run/secret/flowgent/tls:ro
     - e2e-workspace:/var/flowgent
     depends_on:
       postgres:
@@ -49,8 +51,15 @@ services:
   web:
     image: ${E2E_IMAGE_FLOWGENT_WEB}
     environment:
-      FLOWGENT_API_UPSTREAM: http://flowgent:9999
+      FLOWGENT_API_UPSTREAM: https://flowgent:9999
+      FLOWGENT_TLS_CERT_FILE: /run/secret/flowgent/tls/tls.crt
+      FLOWGENT_TLS_KEY_FILE: /run/secret/flowgent/tls/tls.key
+      FLOWGENT_TLS_CA_FILE: /run/secret/flowgent/tls/ca.crt
+      FLOWGENT_API_TLS_CA_FILE: /run/secret/flowgent/tls/ca.crt
+      FLOWGENT_API_TLS_NAME: flowgent
       FLOWGENT_DEFAULT_NAMESPACE: security-fixer
+    volumes:
+    - ${FLOWGENT_E2E_CASE_DIR}/reports/.state/docker/tls/web:/run/secret/flowgent/tls:ro
     depends_on:
       flowgent:
         condition: service_started
@@ -170,8 +179,10 @@ services:
     image: ${E2E_IMAGE_ENVOY}
     platform: ${E2E_PLATFORM_ENVOY}
     ports: !override
+    - 127.0.0.1:${FLOWGENT_E2E_HTTP_PORT:-18088}:8081
     - 127.0.0.1:${FLOWGENT_E2E_GATEWAY_PORT:-18089}:8080
     volumes:
+    - ${FLOWGENT_E2E_CASE_DIR}/reports/.state/docker/tls/gateway:/etc/envoy/tls:ro
     - ${FLOWGENT_E2E_CASE_DIR}/reports/.state/docker/envoy.yaml:/etc/envoy/envoy.yaml:ro
     depends_on:
       authguard-authn:
@@ -194,6 +205,7 @@ services:
     - 127.0.0.1:${FLOWGENT_E2E_AUTHN_PORT:-18082}:8082
     - 127.0.0.1:${FLOWGENT_E2E_AUTHN_MGMT_PORT:-18083}:9091
     volumes:
+    - ${FLOWGENT_E2E_CASE_DIR}/reports/.state/docker/tls/authguard-web:/etc/authguard/tls:ro
     - ${FLOWGENT_E2E_CASE_DIR}/reports/.state/docker/authguard.yaml:/etc/authguard/authguard.yaml:ro
     depends_on:
       postgres:

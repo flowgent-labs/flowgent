@@ -55,8 +55,8 @@ only with `FLOWGENT_E2E_APPLICATION_HOST`. Run the runner without
 The Web remains available on diagnostic NodePort `31080`, but its API proxy uses
 the protected Flowgent listener and anonymous requests fail closed. The retained
 standalone acceptance login is stored (not printed) in the Kubernetes Secret
-`acceptance-credentials` in `e2e-flowgent-authguard-system`; TOTP is deliberately disabled for this
-password-only acceptance account.
+`acceptance-credentials` in `e2e-flowgent-authguard-system`. The account is activated
+through an administrator invitation, password setup and mandatory TOTP enrollment.
 
 The copy/paste-ready human review procedure is in
 [`MANUAL_ACCEPTANCE.md`](MANUAL_ACCEPTANCE.md). After acceptance,
@@ -65,12 +65,12 @@ namespace deletion, then applies bounded finalizer recovery only to owned E2E
 objects and verifies that no release, namespace, Pod, PV, or cluster-scoped
 E2E object remains.
 
-AuthGuard's `authn.totp.enabled` flag enables the TOTP enrollment/verifier
-capability and publishes `standalone.password.totp.enabled=true` in application metadata, which
-makes Hosted Login render the code input. It does not by itself require TOTP for
-every password identity: server-side verification is required only after that
-identity has a non-revoked enrolled TOTP credential. This acceptance profile
-sets the flag to `false`, so the retained account is intentionally password-only.
+The E2E sets `authn.standalone.password.totp.enabled=true` and keeps public
+registration disabled. Login requires the retained email/password and an
+RFC 6238 code from the enrolled factor. TLS is verified at the Gateway and all
+application backends; the isolated CA's public certificate is exported to
+`reports/transport-ca.pem`. Browser automation pins only the Gateway's issued
+public key, while protocol checks validate CA/SAN and reject plaintext.
 
 The same runner also provides a functionally equivalent Docker Compose backend:
 

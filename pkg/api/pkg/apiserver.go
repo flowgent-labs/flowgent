@@ -19,6 +19,7 @@ import (
 	"github.com/flowgent-labs/flowgent/api/pkg/nodepayload"
 	tracequery "github.com/flowgent-labs/flowgent/api/pkg/trace"
 	tracing "github.com/flowgent-labs/flowgent/common/pkg/tracing"
+	"github.com/flowgent-labs/flowgent/common/pkg/transport"
 	"github.com/flowgent-labs/flowgent/common/pkg/utils"
 	"github.com/flowgent-labs/flowgent/config/pkg/config"
 	"github.com/flowgent-labs/flowgent/model/pkg/entities"
@@ -224,7 +225,7 @@ func (s *FlowgentApiServer) Start(ctx context.Context) error {
 	}
 	go func() {
 		slog.Info("REST API server", "addr", s.restServer.Addr)
-		if err := s.restServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := transport.ListenAndServe(s.restServer, s.cfg.Server.TLS.CertificateFile, s.cfg.Server.TLS.PrivateKeyFile); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("REST server: %v", err)
 		}
 	}()

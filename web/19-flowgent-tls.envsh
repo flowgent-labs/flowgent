@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+export FLOWGENT_TLS_LISTEN="" FLOWGENT_TLS_CONFIG="" FLOWGENT_API_TLS_CONFIG=""
+if [ -n "${FLOWGENT_TLS_CERT_FILE:-}${FLOWGENT_TLS_KEY_FILE:-}" ]; then
+  : "${FLOWGENT_TLS_CERT_FILE:?TLS certificate is required}"
+  : "${FLOWGENT_TLS_KEY_FILE:?TLS private key is required}"
+  test -r "$FLOWGENT_TLS_CERT_FILE" && test -r "$FLOWGENT_TLS_KEY_FILE"
+  export FLOWGENT_TLS_LISTEN=ssl
+  FLOWGENT_TLS_CONFIG="ssl_certificate $FLOWGENT_TLS_CERT_FILE;
+    ssl_certificate_key $FLOWGENT_TLS_KEY_FILE;
+    ssl_protocols TLSv1.2 TLSv1.3;"
+  export FLOWGENT_TLS_CONFIG
+fi
+case "$FLOWGENT_API_UPSTREAM" in
+  https://*)
+    : "${FLOWGENT_API_TLS_CA_FILE:?HTTPS API trust CA is required}"
+    : "${FLOWGENT_API_TLS_NAME:?HTTPS API server name is required}"
+    test -r "$FLOWGENT_API_TLS_CA_FILE"
+    FLOWGENT_API_TLS_CONFIG="proxy_ssl_server_name on;
+      proxy_ssl_name $FLOWGENT_API_TLS_NAME;
+      proxy_ssl_verify on;
+      proxy_ssl_trusted_certificate $FLOWGENT_API_TLS_CA_FILE;"
+    export FLOWGENT_API_TLS_CONFIG
+    ;;
+esac
+
+# The official entrypoint sources *.envsh so exports reach envsubst.

@@ -1,6 +1,6 @@
 {{- if .Values.application.enabled }}
 {{- if .Values.web.enabled }}
-{{- $apiUpstream := .Values.web.apiUpstream | default (printf "http://%s-apiserver:%v" (include "flowgent.fullname" .) .Values.apiserver.service.restPort) -}}
+{{- $apiUpstream := .Values.web.apiUpstream | default (printf "%s://%s-apiserver.%s.svc.cluster.local:%v" (ternary "https" "http" .Values.application.tls.enabled) (include "flowgent.fullname" .) .Release.Namespace .Values.apiserver.service.restPort) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -32,20 +32,54 @@ spec:
               value: {{ $apiUpstream | quote }}
             - name: FLOWGENT_DEFAULT_NAMESPACE
               value: {{ .Values.runtime.namespace.defaultNamespace | default "default" | quote }}
+
+{{- if .Values.application.tls.enabled }}
+            - name: FLOWGENT_TLS_CERT_FILE
+              value: /run/secret/flowgent/tls/tls.crt
+            - name: FLOWGENT_TLS_KEY_FILE
+              value: /run/secret/flowgent/tls/tls.key
+            - name: FLOWGENT_TLS_CA_FILE
+              value: /run/secret/flowgent/tls/ca.crt
+            - name: FLOWGENT_API_TLS_CA_FILE
+              value: /run/secret/flowgent/api-tls/ca.crt
+            - name: FLOWGENT_API_TLS_NAME
+              value: {{ printf "%s-apiserver.%s.svc.cluster.local" (include "flowgent.fullname" .) .Release.Namespace | quote }}
+          volumeMounts:
+            - name: tls
+              mountPath: /run/secret/flowgent/tls
+              readOnly: true
+            - name: api-tls
+              mountPath: /run/secret/flowgent/api-tls
+              readOnly: true
+{{- end }}
           resources:
             {{- toYaml .Values.web.resources | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /healthz
               port: http
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.application.tls.enabled }}
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /healthz
               port: http
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.application.tls.enabled }}
             initialDelaySeconds: 10
             periodSeconds: 30
+{{- if .Values.application.tls.enabled }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ include "flowgent.fullname" . }}-web-tls
+        - name: api-tls
+          secret:
+            secretName: {{ include "flowgent.fullname" . }}-apiserver-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
+{{- end }}
 ---
 apiVersion: v1
 kind: Service

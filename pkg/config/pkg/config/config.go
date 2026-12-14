@@ -49,14 +49,22 @@ type A2AConfig struct {
 }
 
 type ServerConfig struct {
-	Host            string `json:"host" yaml:"host"`
-	Port            int    `json:"port" yaml:"port"`
-	InternalPort    int    `json:"internal_port" yaml:"internal_port"`
-	ContextPath     string `json:"context_path" yaml:"context_path"`
-	ShutdownTimeout string `json:"shutdown_timeout" yaml:"shutdown_timeout"`
-	MaxBodyBytes    int    `json:"max_body_bytes" yaml:"max_body_bytes"`
-	ReadTimeout     string `json:"read_timeout" yaml:"read_timeout"`
-	WriteTimeout    string `json:"write_timeout" yaml:"write_timeout"`
+	TLS             ServerTLSConfig `json:"tls" yaml:"tls"`
+	Host            string          `json:"host" yaml:"host"`
+	Port            int             `json:"port" yaml:"port"`
+	InternalPort    int             `json:"internal_port" yaml:"internal_port"`
+	ContextPath     string          `json:"context_path" yaml:"context_path"`
+	ShutdownTimeout string          `json:"shutdown_timeout" yaml:"shutdown_timeout"`
+	MaxBodyBytes    int             `json:"max_body_bytes" yaml:"max_body_bytes"`
+	ReadTimeout     string          `json:"read_timeout" yaml:"read_timeout"`
+	WriteTimeout    string          `json:"write_timeout" yaml:"write_timeout"`
+}
+
+// ServerTLSConfig configures the public API listener independently of the
+// private control-plane listener.
+type ServerTLSConfig struct {
+	CertificateFile string `json:"certificate_file" yaml:"certificate_file"`
+	PrivateKeyFile  string `json:"private_key_file" yaml:"private_key_file"`
 }
 
 type MgmtConfig struct {
@@ -111,7 +119,6 @@ type LoggingConfig struct {
 // evaluation, and credential lifecycle are owned by AuthGuard.
 type AuthGuardAdapterConfig struct {
 	Enabled   bool   `json:"enabled" yaml:"enabled"`
-	Partition string `json:"partition" yaml:"partition"`
 	Service   string `json:"service" yaml:"service"`
 	Region    string `json:"region" yaml:"region"`
 	Tenant    string `json:"tenant" yaml:"tenant"`

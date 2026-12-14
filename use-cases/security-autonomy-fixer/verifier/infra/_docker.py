@@ -166,8 +166,12 @@ class FlowgentDockerDeployment(BaseDeployer):
         status = self._compose("ps", "-a", timeout_seconds=30)
         if "Exit " in status.output:
             raise RuntimeError("one or more Docker E2E services exited during startup")
-        self._wait_http(config.LOCAL_AUTHN_MGMT_PORT, "/readyz", timeout_seconds=180)
-        self._wait_http(config.LOCAL_AUTHZ_MGMT_PORT, "/readyz", timeout_seconds=180)
+        self._wait_http(
+            config.LOCAL_AUTHN_MGMT_PORT, "/readyz", timeout_seconds=180, tls=True
+        )
+        self._wait_http(
+            config.LOCAL_AUTHZ_MGMT_PORT, "/readyz", timeout_seconds=180, tls=True
+        )
         self._probe_endpoints()
 
     def import_config(self) -> None:
@@ -237,7 +241,7 @@ class FlowgentDockerDeployment(BaseDeployer):
         return self._compose("exec", "-T", "flowgent", *command)
 
     def verify_authguard(self, *, resource_scope: bool = True) -> None:
-        self._wait_http(config.LOCAL_AUTHZ_MGMT_PORT, "/readyz")
+        self._wait_http(config.LOCAL_AUTHZ_MGMT_PORT, "/readyz", tls=True)
         token, principal_id = self._social_login()
         api_token = self.environment["AUTHGUARD_API_TOKEN"]
         authguard.AuthGuardRuntime._install_policy(
@@ -312,65 +316,20 @@ class FlowgentDockerDeployment(BaseDeployer):
             ),
             encoding="utf-8",
         )
-        envoy_document = yaml.safe_load(
-            (config.CONFIG_DIR / "envoy/envoy.yaml").read_text()
-        )
-        filters = envoy_document["static_resources"]["listeners"][0]["filter_chains"][
-            0
-        ]["filters"][0]["typed_config"]["http_filters"]
-        jwt = next(
-            item["typed_config"]
-            for item in filters
-            if item["name"] == "envoy.filters.http.jwt_authn"
-        )
-        jwt["providers"]["authguard"]["issuer"] = authguard.AUTHN_ISSUER
-        (STATE_DIR / "envoy.yaml").write_text(
-            yaml.safe_dump(envoy_document, sort_keys=False), encoding="utf-8"
-        )
-        authguard_document = yaml.safe_load(
-            authguard.AuthGuardRuntime.runtime_config(
-                "",
-                "postgres",
-                "5432",
-                "test",
-                mock_url="http://mock-github:8080",
-                ldap_url="ldap://ldap:389",
-                redis_url="redis://authguard-redis-0:6379",
-            )
-        )
-        authguard_document["authn"]["providers"]["github"][
-            "clientSecret"
-        ] = authguard.GITHUB_CLIENT_SECRET
-        authguard_document["authn"]["token"]["privateKey"] = self.environment[
-            "AUTHGUARD_SESSION_PRIVATE_KEY"
-        ]
-        authguard_document["authn"]["applications"] = {
-            "flowgent": authguard.AuthGuardRuntime.application_registration()
-        }
-        authguard_document["authz"]["scope_delivery"][
-            "direct_context_hmac_key"
-        ] = self.environment["AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY"]
-        authguard_document["authz"]["api"]["token"] = self.environment[
-            "AUTHGUARD_API_TOKEN"
-        ]
-        authguard_document["authz"]["principal_discovery"]["ldap"][0]["auth"][
-            "bind_password"
-        ] = self.environment["AUTHGUARD_LDAP_BIND_PASSWORD"]
-        authguard_document["storage"]["postgres"]["password"] = "test"
-        authguard_document["cache"]["redis"]["password"] = self.environment[
-            "AUTHGUARD_REDIS_PASSWORD"
-        ]
-        (STATE_DIR / "authguard.yaml").write_text(
-            yaml.safe_dump(authguard_document, sort_keys=False), encoding="utf-8"
-        )
+        from verifier.infra._docker_authguard import prepare_transport
+
+        prepare_transport(STATE_DIR, self.environment)
 
         flowgent_document = yaml.safe_load(
             config.CONSOLE_CFG.read_text(encoding="utf-8")
         )
+        flowgent_document["server"]["tls"] = {
+            "certificate_file": "/run/secret/flowgent/tls/tls.crt",
+            "private_key_file": "/run/secret/flowgent/tls/tls.key",
+        }
         flowgent_document["authguard_adapter"].update(
             {
                 "enabled": True,
-                "partition": "prod",
                 "service": "flowgent",
                 "region": "global",
                 "tenant": "example-corp",
@@ -477,6 +436,16 @@ class FlowgentDockerDeployment(BaseDeployer):
                 if key not in persisted:
                     persisted[key] = secrets.token_urlsafe(32)
                     changed = True
+            if "AUTHGUARD_RESIGN_PRIVATE_KEY" not in persisted:
+                persisted[
+                    "AUTHGUARD_RESIGN_PRIVATE_KEY"
+                ] = authguard.AuthGuardRuntime._session_key_and_jwks()[0]
+                changed = True
+            if "AUTHGUARD_PASSWORD_TOTP_KEY_BASE64" not in persisted:
+                persisted["AUTHGUARD_PASSWORD_TOTP_KEY_BASE64"] = base64.b64encode(
+                    secrets.token_bytes(32)
+                ).decode()
+                changed = True
             if changed:
                 secret_file.write_text(
                     json.dumps(persisted, indent=2) + "\n", encoding="utf-8"
@@ -490,6 +459,12 @@ class FlowgentDockerDeployment(BaseDeployer):
             "AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY": secrets.token_urlsafe(48),
             "AUTHGUARD_API_TOKEN": secrets.token_urlsafe(48),
             "AUTHGUARD_SESSION_PRIVATE_KEY": private_key,
+            "AUTHGUARD_RESIGN_PRIVATE_KEY": authguard.AuthGuardRuntime._session_key_and_jwks()[
+                0
+            ],
+            "AUTHGUARD_PASSWORD_TOTP_KEY_BASE64": base64.b64encode(
+                secrets.token_bytes(32)
+            ).decode(),
             "FLOWGENT_NOTIFICATION_KEY_V1": base64.b64encode(os.urandom(32)).decode(),
             "FLOWGENT_E2E_NOTIFICATION_TOKEN": secrets.token_urlsafe(32),
             "SONAR_SCANNER_API_TOKEN": secrets.token_urlsafe(32),
@@ -576,16 +551,26 @@ class FlowgentDockerDeployment(BaseDeployer):
             (DOCKER_WEB_PORT, "/healthz"),
             (DOCKER_NOTIFICATION_PORT, "/healthz"),
         ):
-            self._wait_http(port, path, timeout_seconds=180)
+            self._wait_http(
+                port, path, timeout_seconds=180, tls=port == DOCKER_WEB_PORT
+            )
 
     @staticmethod
-    def _wait_http(port: int, path: str, timeout_seconds: int = 60) -> None:
+    def _wait_http(
+        port: int, path: str, timeout_seconds: int = 60, *, tls: bool = False
+    ) -> None:
         deadline = time.monotonic() + timeout_seconds
         last_error: Exception | None = None
         while time.monotonic() < deadline:
             try:
                 with request.urlopen(
-                    f"http://127.0.0.1:{port}{path}", timeout=3
+                    f"{'https' if tls else 'http'}://127.0.0.1:{port}{path}",
+                    timeout=3,
+                    **(
+                        {"context": authguard.CertificateRuntime.context()}
+                        if tls
+                        else {}
+                    ),
                 ) as response:
                     if response.status == 200:
                         return

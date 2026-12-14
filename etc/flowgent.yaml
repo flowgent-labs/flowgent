@@ -62,7 +62,6 @@ logging:
 # ── AuthGuard Adapter ────────────────────────────────────────────────────────
 authguard_adapter:
   enabled: false
-  partition: "prod"
   service: "flowgent"
   region: "global"
   tenant: "example-corp"

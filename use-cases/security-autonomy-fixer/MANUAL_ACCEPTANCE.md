@@ -93,26 +93,27 @@ AuthGuard SecurityPolicy must be accepted with resolved references.
 ## 3. Public and diagnostic security boundaries
 
 ```bash
-curl -sS -o /dev/null -w 'public dashboard: %{http_code}\n' \
+E2E_CA_FILE=use-cases/security-autonomy-fixer/reports/transport-ca.pem
+curl --cacert "$E2E_CA_FILE" -sS -o /dev/null -w 'public dashboard: %{http_code}\n' \
   https://flowgent.wl4g.com/dashboard
-curl -sS -o /dev/null -w 'public anonymous API: %{http_code}\n' \
+curl --cacert "$E2E_CA_FILE" -sS -o /dev/null -w 'public anonymous API: %{http_code}\n' \
   https://flowgent.wl4g.com/api/v1/security-fixer/agent-graphs
 
 NODE_IP=$(k get node -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-curl -sS -o /dev/null -w 'NodePort dashboard: %{http_code}\n' \
-  "http://${NODE_IP}:31080/dashboard"
-curl -sS -o /dev/null -w 'NodePort anonymous API: %{http_code}\n' \
-  "http://${NODE_IP}:31080/api/v1/security-fixer/agent-graphs"
+curl --cacert "$E2E_CA_FILE" --resolve "flowgent-web.e2e-flowgent-system.svc.cluster.local:31080:${NODE_IP}" -sS -o /dev/null -w 'NodePort dashboard: %{http_code}\n' \
+  "https://flowgent-web.e2e-flowgent-system.svc.cluster.local:31080/dashboard"
+curl --cacert "$E2E_CA_FILE" --resolve "flowgent-web.e2e-flowgent-system.svc.cluster.local:31080:${NODE_IP}" -sS -o /dev/null -w 'NodePort anonymous API: %{http_code}\n' \
+  "https://flowgent-web.e2e-flowgent-system.svc.cluster.local:31080/api/v1/security-fixer/agent-graphs"
 
-curl -sS https://flowgent.wl4g.com/.well-known/authn.json |
-  jq '{application, standalone}'
+curl --cacert "$E2E_CA_FILE" -sS https://flowgent.wl4g.com/.well-known/authn.json |
+  jq '{bizApp, standalone}'
 ```
 
 Expected results:
 
 - Both dashboard requests return the SPA shell with HTTP `200`.
 - Both anonymous API requests return `401`; NodePort must not bypass AuthGuard.
-- AuthN metadata reports password login enabled and TOTP disabled.
+- AuthN metadata reports password login and TOTP enabled; public registration is disabled.
 - A fresh browser visiting the public dashboard is redirected to Hosted Login
   before any protected business data is rendered.
 
@@ -124,12 +125,11 @@ in the E2E Secret:
 ```bash
 k get secret acceptance-credentials \
   -n e2e-flowgent-authguard-system \
-  -o go-template='username={{index .data "username" | base64decode}}{{"\n"}}password={{index .data "password" | base64decode}}{{"\n"}}'
+  -o go-template='email={{index .data "email" | base64decode}}{{"\n"}}password={{index .data "password" | base64decode}}{{"\n"}}totp-secret={{index .data "totp-secret" | base64decode}}{{"\n"}}'
 ```
 
 Open <https://flowgent.wl4g.com/dashboard>, sign in with those credentials, and
-leave the TOTP field empty—the retained acceptance profile intentionally has
-TOTP disabled.
+enter a current RFC 6238 code from the enrolled factor in that Secret.
 
 ## 5. UI acceptance
 

@@ -1,0 +1,48 @@
+{{- if and .Values.application.enabled .Values.application.tls.enabled }}
+{{- $root := . -}}
+{{- range $component := list "apiserver" "web" }}
+{{- if (index $root.Values $component).enabled }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "flowgent.fullname" $root }}-{{ $component }}-tls
+  labels:
+    {{- include "flowgent.labels" $root | nindent 4 }}
+spec:
+  secretName: {{ include "flowgent.fullname" $root }}-{{ $component }}-tls
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always
+  usages: [digital signature, key encipherment, server auth]
+  dnsNames:
+    {{- $service := printf "%s-%s" (include "flowgent.fullname" $root) $component }}
+    - {{ $service }}
+    - {{ $service }}.{{ $root.Release.Namespace }}
+    - {{ $service }}.{{ $root.Release.Namespace }}.svc
+    - {{ $service }}.{{ $root.Release.Namespace }}.svc.cluster.local
+  ipAddresses: [127.0.0.1, "::1"]
+  issuerRef:
+    {{- toYaml (required "global.pki.issuerRef is required for business TLS" (get ($root.Values.global.pki | default dict) "issuerRef")) | nindent 4 }}
+---
+apiVersion: gateway.networking.k8s.io/v1alpha3
+kind: BackendTLSPolicy
+metadata:
+  name: {{ include "flowgent.fullname" $root }}-{{ $component }}
+  labels:
+    {{- include "flowgent.labels" $root | nindent 4 }}
+spec:
+  targetRefs:
+    - group: ""
+      kind: Service
+      name: {{ $service }}
+  validation:
+    hostname: {{ $service }}.{{ $root.Release.Namespace }}.svc.cluster.local
+    caCertificateRefs:
+      - group: ""
+        kind: Secret
+        name: {{ $service }}-tls
+{{- end }}
+{{- end }}
+{{- end }}

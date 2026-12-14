@@ -702,7 +702,7 @@ class ComponentRenderingTests(unittest.TestCase):
         from verifier.infra._authguard import AuthGuardRuntime
 
         registration = AuthGuardRuntime.application_registration()
-        for uri in registration["returnUris"]:
+        for uri in registration["return_uris"]:
             self.assertIn(urlsplit(uri).hostname, registration["hosts"])
         for uri in (registration["logo"], registration["theme"]["stylesheet"]):
             self.assertTrue(
@@ -710,6 +710,62 @@ class ComponentRenderingTests(unittest.TestCase):
                     ROOT / "deploy/helm/flowgent/files/authguard-theme" / Path(uri).name
                 ).is_file()
             )
+
+    def test_authguard_application_uses_shared_runtime_root(self):
+        import yaml
+        from verifier.infra._authguard import AuthGuardRuntime, APPLICATION_HOST
+
+        rendered = E2EKubernetesDeployer.helm_template(ROOT / "deploy/helm/flowgent", {
+            "application": {"enabled": False},
+            "authguard-middleware": {"enabled": True, "adapter": {"existingSecret": "fixture"}},
+        })
+        configurations = [yaml.safe_load(item["data"]["authguard.yaml"])
+                          for item in self.flatten(rendered)
+                          if item.get("kind") == "ConfigMap" and "authguard.yaml" in item.get("data", {})]
+        self.assertEqual(len(configurations), 1)
+        application = configurations[0]["applications"]["flowgent"]
+        self.assertEqual(application["hosts"], [APPLICATION_HOST])
+        self.assertEqual(application["display_name"], "Flowgent")
+        self.assertNotIn("applications", configurations[0]["authn"])
+        runtime = yaml.safe_load(AuthGuardRuntime.runtime_config("middleware", "postgres", "5432", "test"))
+        self.assertTrue(runtime["authn"]["resign"]["enabled"])
+        password = runtime["authn"]["standalone"]["password"]
+        self.assertTrue(password["totp"]["enabled"])
+        self.assertFalse(password["registration"]["public"]["enabled"])
+        self.assertTrue(password["registration"]["invitation"]["enabled"])
+        self.assertEqual(runtime["server"]["authz"]["api_key"], "${AG_AUTHZ_API_KEY}")
+
+    def test_business_tls_has_independent_identities_and_verified_backends(self):
+        import yaml
+        rendered = E2EKubernetesDeployer.helm_template(ROOT / "deploy/helm/flowgent", {
+            "application": {"tls": {"enabled": True}},
+            "global": {"pki": {"issuerRef": {"name": "shared-ca", "kind": "ClusterIssuer"}}},
+        })
+        resources = self.flatten(rendered)
+        certificates = [item for item in resources if item.get("kind") == "Certificate"]
+        self.assertEqual(len(certificates), 2)
+        identities = {item["spec"]["secretName"] for item in certificates}
+        self.assertEqual(len(identities), 2)
+        self.assertTrue(all(item["spec"]["issuerRef"]["name"] == "shared-ca" for item in certificates))
+        policies = [item for item in resources if item.get("kind") == "BackendTLSPolicy"]
+        self.assertEqual(len(policies), 2)
+        self.assertEqual({item["spec"]["validation"]["caCertificateRefs"][0]["name"] for item in policies}, identities)
+        deployments = [item for item in resources if item.get("kind") == "Deployment"
+                       and item["metadata"]["name"].endswith(("-apiserver", "-web"))]
+        self.assertEqual(len(deployments), 2)
+        for deployment in deployments:
+            container = deployment["spec"]["template"]["spec"]["containers"][0]
+            self.assertEqual(container["livenessProbe"]["httpGet"]["scheme"], "HTTPS")
+            self.assertFalse(any(volume.get("secret", {}).get("secretName") == "shared-ca"
+                                 for volume in deployment["spec"]["template"]["spec"]["volumes"]))
+        config = next(item for item in resources if item.get("kind") == "ConfigMap"
+                      and "flowgent.yaml" in item.get("data", {}))
+        self.assertEqual(yaml.safe_load(config["data"]["flowgent.yaml"])["server"]["tls"]["certificate_file"],
+                         "/run/secret/flowgent/tls/tls.crt")
+
+    def test_acceptance_totp_matches_rfc6238(self):
+        from verifier.infra._account import totp
+        self.assertEqual(totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 1), "287082")
 
     def test_component_manifests_preserve_runtime_contracts(self):
         pg = importlib.import_module("verifier.infra._postgres")
@@ -1537,7 +1593,7 @@ class DeploymentStandardTests(unittest.TestCase):
         for name, expected in {
             "flowgent": {29999, 29998, 19992}, "web": {21080},
             "postgres": {25432}, "emqx": {11883, 18084},
-            "jaeger": {16688}, "prometheus": {19092}, "envoy": {18089},
+            "jaeger": {16688}, "prometheus": {19092}, "envoy": {18088, 18089},
             "authguard-authn": {18082, 18083},
             "authguard-authz": {19090, 19091},
         }.items():
