@@ -21,6 +21,8 @@ from util.images import E2EImagesDefinitions
 from util.kubernetes import E2EKubernetesDeployer
 from util.process import E2EProcessHelper
 from verifier.context import BaseDeployer, VerificationContext
+from verifier.infra._certificates import CertificateRuntime
+from verifier.infra._account import next_totp, totp
 from verifier.infra._kubernetes import (
     AUTHGUARD_IMAGE,
     AUTHGUARD_WEB_IMAGE,
@@ -46,7 +48,8 @@ ENVOY_GATEWAY_NAME = os.getenv("FLOWGENT_E2E_ENVOY_GATEWAY_NAME", "envoy-gateway
 ENVOY_DATA_PLANE_NAME = os.getenv("FLOWGENT_E2E_ENVOY_NAME", "envoy")
 # Keep the LoadBalancer listener clear of both the adjacent AuthGuard E2E's
 # port 80 and this use case's host-side SonarQube MCP bridge on port 18080.
-GATEWAY_LISTENER_PORT = 28080
+GATEWAY_HTTP_PORT = 28080
+GATEWAY_LISTENER_PORT = 28443
 # The retained E2E release is also the human acceptance environment. Keep its
 # real HTTPS host in the generated AuthGuard Application and Gateway routes;
 # localhost remains a second, explicit host solely for the automated browser
@@ -62,14 +65,13 @@ for host_variable, host_value in (
     if not host_value or "://" in host_value or "/" in host_value:
         raise ValueError(f"{host_variable} must be a DNS host without scheme or path")
 APPLICATION_DISPLAY_NAME = "Flowgent Security Autonomy Fixer"
-AUTHN_ISSUER = f"http://{BROWSER_HOST}:{config.LOCAL_GATEWAY_PORT}"
+AUTHN_ISSUER = f"https://{BROWSER_HOST}:{config.LOCAL_GATEWAY_PORT}"
 AUDIENCE = "flowgent"
 DEFAULT_AUTHGUARD_DATABASE = "flowgent"
 AUTHGUARD_SCHEMA = "e2e_flowgent_authguard"
 AUTHGUARD_REDIS_NAME = "authguard-redis"
 GITHUB_CLIENT_ID = "e2e-flowgent-github"
 GITHUB_CLIENT_SECRET = "e2e-flowgent-github-secret"
-LDAP_ISSUER = f"urn:authguard:{config.RESOURCE_PREFIX}:ldap:example-corp"
 MOCK_GITHUB_SCRIPT = (
     config.USE_CASE_DIR / "deploy" / "mock-github-service" / "source" / "server.py"
 )
@@ -152,18 +154,6 @@ class AuthGuardRuntime:
         )
 
     @staticmethod
-    def _existing_secret_keys(namespace: str) -> set[str]:
-        result = subprocess.run(
-            ["kubectl", "get", "secret", AUTH_SECRET, "-n", namespace, "-o", "json"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        if result.returncode != 0:
-            return set()
-        return set(json.loads(result.stdout).get("data", {}))
-
-    @staticmethod
     def _existing_secret_data(namespace: str, name: str) -> dict[str, str]:
         result = subprocess.run(
             ["kubectl", "get", "secret", name, "-n", namespace, "-o", "json"],
@@ -224,7 +214,14 @@ class AuthGuardRuntime:
                 f"  Reusing acceptance credentials: {namespace}/{ACCEPTANCE_SECRET} "
                 "(password redacted)"
             )
-        return username, password
+        email = existing.get("email") or (
+            username if "@" in username else f"{username}@{APPLICATION_HOST}"
+        )
+        if "email" not in existing:
+            AuthGuardRuntime._apply_secret(
+                namespace, ACCEPTANCE_SECRET, {"email": email}
+            )
+        return email, password
 
     @staticmethod
     def _ldap_config(bind_password: str) -> str:
@@ -276,40 +273,89 @@ class AuthGuardRuntime:
 
     @staticmethod
     def _ensure_secret(namespace: str) -> tuple[str, str]:
-        required = {
-            "AUTHGUARD_GITHUB_CLIENT_SECRET",
-            "AUTHGUARD_LDAP_BIND_PASSWORD",
-            "AUTHGUARD__STORAGE__POSTGRES__PASSWORD",
-            "AUTHGUARD__CACHE__REDIS__PASSWORD",
-            "AUTHGUARD__AUTHZ__API__TOKEN",
-            "AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY",
-            "AUTHGUARD_AUTHN_SESSION_PRIVATE_KEY",
-            "AUTHGUARD_AUTHN_SESSION_JWKS",
-        }
-        if required.issubset(AuthGuardRuntime._existing_secret_keys(namespace)):
-            print(f"  Reusing isolated AuthGuard Secret: {namespace}/{AUTH_SECRET}")
-            return AUTH_SECRET, ""
+        data = AuthGuardRuntime._existing_secret_data(namespace, AUTH_SECRET)
         private_key, jwks = AuthGuardRuntime._session_key_and_jwks()
-        bind_password = secrets.token_urlsafe(36)
-        access_context_hmac_key = secrets.token_urlsafe(48)
-        data = {
+        resign_key, _ = AuthGuardRuntime._session_key_and_jwks()
+        defaults = {
             "AUTHGUARD_GITHUB_CLIENT_SECRET": GITHUB_CLIENT_SECRET,
-            "AUTHGUARD_LDAP_BIND_PASSWORD": bind_password,
+            "AUTHGUARD_LDAP_BIND_PASSWORD": secrets.token_urlsafe(36),
             "AUTHGUARD__STORAGE__POSTGRES__PASSWORD": os.getenv(
                 "FLOWGENT_PG_PASSWORD", "test"
             ),
             "AUTHGUARD__CACHE__REDIS__PASSWORD": secrets.token_urlsafe(36),
             "AUTHGUARD__AUTHZ__API__TOKEN": secrets.token_urlsafe(48),
-            "AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY": access_context_hmac_key,
+            "AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY": secrets.token_urlsafe(48),
             "AUTHGUARD_AUTHN_SESSION_PRIVATE_KEY": private_key,
             "AUTHGUARD_AUTHN_SESSION_JWKS": jwks,
+            "AUTHGUARD_RESIGN_PRIVATE_KEY_BASE64": base64.b64encode(
+                resign_key.encode()
+            ).decode(),
+            "AUTHGUARD_PASSWORD_TOTP_KEY_BASE64": base64.b64encode(
+                secrets.token_bytes(32)
+            ).decode(),
         }
+        for key, value in defaults.items():
+            data.setdefault(key, value)
+        key = serialization.load_pem_private_key(
+            base64.b64decode(data["AUTHGUARD_RESIGN_PRIVATE_KEY_BASE64"]), password=None
+        )
+        data["AUTHGUARD_TOKEN_PUBLIC_KEY_BASE64"] = base64.b64encode(
+            key.public_key().public_bytes(
+                serialization.Encoding.PEM,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        ).decode()
+        AuthGuardRuntime._apply_secret(namespace, AUTH_SECRET, data)
+        shared = {
+            name: data[name]
+            for name in (
+                "AUTHGUARD__STORAGE__POSTGRES__PASSWORD",
+                "AUTHGUARD__CACHE__REDIS__PASSWORD",
+            )
+        }
+        authn = {
+            **shared,
+            "AG_AUTHN_CANONICAL_TOKEN_PRIVATE_KEY_BASE64": base64.b64encode(
+                data["AUTHGUARD_AUTHN_SESSION_PRIVATE_KEY"].encode()
+            ).decode(),
+            "AG_AUTHN_OAUTH2_GITHUB_SECRET": data["AUTHGUARD_GITHUB_CLIENT_SECRET"],
+            "AG_AUTHN_PASSWORD_TOTP_KEY_BASE64": data[
+                "AUTHGUARD_PASSWORD_TOTP_KEY_BASE64"
+            ],
+        }
+        authz = {
+            **shared,
+            "AG_AUTHZ_API_KEY": data["AUTHGUARD__AUTHZ__API__TOKEN"],
+            "AG_AUTHZ_SCOPE_CONTEXT_HMAC_KEY": data[
+                "AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY"
+            ],
+            "AG_AUTHZ_LDAP_BIND_PASSWORD": data["AUTHGUARD_LDAP_BIND_PASSWORD"],
+            "AG_AUTHN_RESIGN_PRIVATE_KEY_BASE64": data[
+                "AUTHGUARD_RESIGN_PRIVATE_KEY_BASE64"
+            ],
+        }
+        for role, payload in (("authn", authn), ("authz", authz)):
+            AuthGuardRuntime._apply_secret(
+                namespace,
+                f"authguard-{role}-secrets",
+                {
+                    "env": "\n".join(f"{key}={value}" for key, value in payload.items())
+                    + "\n"
+                },
+            )
+        print(
+            f"  Isolated AuthGuard role credentials ready: {namespace} (values redacted)"
+        )
+        return AUTH_SECRET, data["AUTHGUARD_LDAP_BIND_PASSWORD"]
+
+    @staticmethod
+    def _apply_secret(namespace: str, name: str, data: dict[str, str]) -> None:
         AuthGuardRuntime._apply(
             {
                 "apiVersion": "v1",
                 "kind": "Secret",
                 "metadata": {
-                    "name": AUTH_SECRET,
+                    "name": name,
                     "namespace": namespace,
                     "labels": {"flowgent.io/e2e-owner": config.RESOURCE_PREFIX},
                 },
@@ -317,8 +363,6 @@ class AuthGuardRuntime:
                 "stringData": data,
             }
         )
-        print(f"  AuthGuard Secret ready: {namespace}/{AUTH_SECRET} (values redacted)")
-        return AUTH_SECRET, bind_password
 
     @staticmethod
     def _secret_value(namespace: str, key: str) -> str:
@@ -381,7 +425,7 @@ class AuthGuardRuntime:
             f"ldap://{LDAP_NAME}.{authguard_namespace}.svc.cluster.local:389"
         )
         redis_url = redis_url or (
-            f"redis://{AUTHGUARD_REDIS_NAME}.{authguard_namespace}.svc.cluster.local:6379"
+            f"rediss://{AUTHGUARD_REDIS_NAME}.{authguard_namespace}.svc.cluster.local:6379"
         )
         database = parse.quote(AuthGuardRuntime._postgres_database(), safe="")
         postgres_url = (
@@ -390,76 +434,104 @@ class AuthGuardRuntime:
         )
         document = {
             "authn": {
-                "totp": {"enabled": False},
-                "oidc": {
-                    "enabled": True,
-                    "clients": {
-                        "flowgent": {
-                            "grantTypes": ["authorization_code"],
-                            "tokenEndpointAuthMethod": "none",
-                            "redirectUris": [f"{AUTHN_ISSUER}/auth/oidc/callback"],
-                            "scopes": ["openid", "profile", "api"],
-                            "browserSession": True,
-                        }
+                "canonical": {
+                    # Explicit GitHub binding is offered on the Account/Security page.
+                    "account_linking": {
+                        "support_providers": ["oauth2:github"],
                     },
+                    "token": {
+                        "issuer": AUTHN_ISSUER,
+                        "audience": AUDIENCE,
+                        "ttl": "30m",
+                        "private_key_base64": "${AG_AUTHN_CANONICAL_TOKEN_PRIVATE_KEY_BASE64}",
+                    },
+                    "challenge_ttl": "2m",
+                },
+                "resign": {
+                    "enabled": True,
+                    "max_ttl": "60s",
+                    "private_key_base64": "${AG_AUTHN_RESIGN_PRIVATE_KEY_BASE64}",
                 },
                 "standalone": {
-                    "enabled": True,
-                    "issuer": f"urn:authguard:{config.RESOURCE_PREFIX}:standalone",
-                    "password": {"minLength": 12},
+                    "password": {
+                        "enabled": True,
+                        "min_length": 12,
+                        "registration": {
+                            "public": {"enabled": False},
+                            "invitation": {"enabled": True},
+                        },
+                        "totp": {
+                            "enabled": True,
+                            "credential_encryption_key_base64": "${AG_AUTHN_PASSWORD_TOTP_KEY_BASE64}",
+                        },
+                    },
+                    "oidc_server": {
+                        "enabled": True,
+                        "clients": {
+                            "flowgent": {
+                                "grant_types": ["authorization_code"],
+                                "token_endpoint_auth_method": "none",
+                                "redirect_uris": [f"{AUTHN_ISSUER}/auth/oidc/callback"],
+                                "scopes": ["openid", "profile", "api"],
+                                "browser_session": True,
+                            }
+                        },
+                    },
                     "webauthn": {
                         "enabled": False,
-                        "rpId": "",
-                        "rpOrigin": "",
-                        "rpName": APPLICATION_DISPLAY_NAME,
+                        "rp_id": "",
+                        "rp_origin": "",
+                        "rp_name": APPLICATION_DISPLAY_NAME,
                     },
+                    "wallet": {"enabled": False},
                 },
-                "providers": {
-                    "github": {
-                        "type": "oauth2",
-                        "issuer": "https://github.com",
-                        "clientId": GITHUB_CLIENT_ID,
-                        "clientSecret": "${AUTHGUARD_GITHUB_CLIENT_SECRET}",
-                        "callbackUrl": (
-                            f"http://{BROWSER_HOST}:{config.LOCAL_GATEWAY_PORT}"
-                            "/auth/federation/oauth2/github/callback"
-                        ),
-                        "authorization": {
-                            "endpoint": f"{mock_url}/github/login/oauth/authorize",
-                            "scopes": ["read:user", "user:email"],
+                "federation": {
+                    "ldap": {"enabled": False},
+                    "oidc": {"enabled": False},
+                    "saml2": {"enabled": False},
+                    "oauth2": {
+                        "enabled": True,
+                        "providers": {
+                            "github": {
+                                "client_id": GITHUB_CLIENT_ID,
+                                "client_secret": "${AG_AUTHN_OAUTH2_GITHUB_SECRET}",
+                                "callback_url": f"{AUTHN_ISSUER}/auth/federation/oauth2/github/callback",
+                                "authorization": {
+                                    "endpoint": f"{mock_url}/github/login/oauth/authorize",
+                                    "scopes": ["read:user", "user:email"],
+                                },
+                                "token": {
+                                    "endpoint": f"{mock_url}/github/login/oauth/access_token",
+                                    "method": "POST",
+                                },
+                                "identity": {
+                                    "endpoint": f"{mock_url}/github/user",
+                                    "subject": "$.id",
+                                    "username": "$.login",
+                                    "email": "$.email",
+                                    "trusted_claims": {"tenant_id": "$.tenant_id"},
+                                },
+                            }
                         },
-                        "token": {
-                            "endpoint": f"{mock_url}/github/login/oauth/access_token",
-                            "method": "POST",
-                        },
-                        "identity": {
-                            "endpoint": f"{mock_url}/github/user",
-                            "subject": "$.id",
-                            "username": "$.login",
-                            "email": "$.email",
-                            "trustedClaims": {"tenant_id": "$.tenant_id"},
-                        },
-                    }
-                },
-                "accountLinking": {
-                    "strategy": "first-login",
-                    "authoritativeProviders": [],
-                    "allowLink": {},
-                },
-                "challengeTtl": "2m",
-                "token": {
-                    "issuer": AUTHN_ISSUER,
-                    "audience": AUDIENCE,
-                    "ttl": "30m",
-                    "privateKey": "${AUTHGUARD_AUTHN_SESSION_PRIVATE_KEY}",
+                    },
                 },
             },
             "server": {
-                "authn_port": 8082,
-                "service_name": "authguard-authz",
-                "host": "0.0.0.0",
-                "port": 8080,
-                "scope_port": 8081,
+                "authn": {
+                    "service_name": "authguard-authn",
+                    "api_http_bind": "0.0.0.0:8082",
+                },
+                "authz": {
+                    "service_name": "authguard-authz",
+                    "api_http_bind": "0.0.0.0:9090",
+                    "ext_auth_grpc_bind": "0.0.0.0:8080",
+                    "scope_grpc_bind": "0.0.0.0:8081",
+                    "api_key": "${AG_AUTHZ_API_KEY}",
+                },
+                "tls": {
+                    "certificate_base64": "${AG_RUNTIME_TLS_CERTIFICATE_BASE64}",
+                    "private_key_base64": "${AG_RUNTIME_TLS_PRIVATE_KEY_BASE64}",
+                },
                 "shutdown_timeout": "15s",
                 "request": {"max_message_bytes": 1048576, "timeout": "5s"},
                 "response": {"max_message_bytes": 1048576},
@@ -482,12 +554,6 @@ class AuthGuardRuntime:
                 },
             },
             "authz": {
-                "api": {
-                    "enabled": True,
-                    "host": "0.0.0.0",
-                    "port": 9090,
-                    "token": "",
-                },
                 "identity": {
                     "token_header": "authorization",
                     "principal_id_claim": "principal_id",
@@ -497,59 +563,52 @@ class AuthGuardRuntime:
                 "scope_delivery": {
                     "direct_urn_limit": 32,
                     "max_direct_header_bytes": 8192,
-                    "direct_context_hmac_key": "${AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY}",
+                    "direct_context_hmac_key": "${AG_AUTHZ_SCOPE_CONTEXT_HMAC_KEY}",
                     "context_ttl": "30s",
                     "scope_token_ttl": "30s",
                 },
                 "principal_discovery": {
-                    "keycloak": [],
-                    "ldap": [
-                        {
-                            "enabled": True,
-                            "discovery_id": "e2e-flowgent-corporate-ldap",
-                            "url": ldap_url,
-                            "issuer": LDAP_ISSUER,
-                            "base_dn": "dc=example,dc=org",
-                            "auth": {
-                                "bind_dn": "cn=svc-authguard,ou=Users,dc=example,dc=org",
-                                "bind_password": "${AUTHGUARD_LDAP_BIND_PASSWORD}",
-                            },
-                            "user": {
-                                "search_base": "",
-                                "object_filter": "(objectClass=posixAccount)",
-                                "id_attribute": "uidNumber",
-                                "name_attribute": "cn",
-                                "display_name_attribute": "displayName",
-                                "email_attribute": "mail",
-                                "search_attributes": [
-                                    "cn",
-                                    "displayName",
-                                    "mail",
-                                    "uidNumber",
-                                ],
-                            },
-                            "group": {
-                                "search_base": "",
-                                "object_filter": "(objectClass=posixGroup)",
-                                "id_attribute": "gidNumber",
-                                "name_attribute": "ou",
-                                "display_name_attribute": "ou",
-                                "search_attributes": ["ou", "gidNumber"],
-                            },
-                            "connect_timeout": "3s",
-                            "request_timeout": "10s",
-                            "max_page_size": 100,
-                            "allow_insecure": True,
-                        }
-                    ],
-                    "custom": [],
+                    "keycloak": {"enabled": False},
+                    "ldap": {
+                        "enabled": True,
+                        "url": ldap_url,
+                        "base_dn": "dc=example,dc=org",
+                        "auth": {
+                            "bind_dn": "cn=svc-authguard,ou=Users,dc=example,dc=org",
+                            "bind_password": "${AG_AUTHZ_LDAP_BIND_PASSWORD}",
+                        },
+                        "user": {
+                            "search_base": "",
+                            "object_filter": "(objectClass=posixAccount)",
+                            "id_attribute": "uidNumber",
+                            "name_attribute": "cn",
+                            "display_name_attribute": "displayName",
+                            "email_attribute": "mail",
+                            "search_attributes": [
+                                "cn",
+                                "displayName",
+                                "mail",
+                                "uidNumber",
+                            ],
+                        },
+                        "group": {
+                            "search_base": "",
+                            "object_filter": "(objectClass=posixGroup)",
+                            "id_attribute": "gidNumber",
+                            "name_attribute": "ou",
+                            "display_name_attribute": "ou",
+                            "search_attributes": ["ou", "gidNumber"],
+                        },
+                        "connect_timeout": "3s",
+                        "request_timeout": "10s",
+                        "max_page_size": 100,
+                        "allow_insecure": True,
+                    },
+                    "custom": {"enabled": False},
                     "scim": {
                         "enabled": False,
-                        "discovery_id": "disabled",
-                        "issuer": LDAP_ISSUER,
                     },
                 },
-                "resign": {"enabled": False, "max_ttl": "60s", "private_key_b64": ""},
             },
             "storage": {
                 "provider": "Postgres",
@@ -599,13 +658,13 @@ class AuthGuardRuntime:
         hosts = list(dict.fromkeys((APPLICATION_HOST, BROWSER_HOST)))
         return {
             "hosts": hosts,
-            "displayName": APPLICATION_DISPLAY_NAME,
+            "display_name": APPLICATION_DISPLAY_NAME,
             "logo": "/auth/assets/themes/custom/flowgent.svg",
             "theme": {
                 "id": "flowgent",
                 "stylesheet": "/auth/assets/themes/custom/flowgent.css",
             },
-            "returnUris": [f"https://{host}/**" for host in hosts],
+            "return_uris": [f"https://{host}/**" for host in hosts],
         }
 
     @staticmethod
@@ -619,6 +678,7 @@ class AuthGuardRuntime:
         print("\n-- Preparing isolated AuthGuard identity services --")
         AuthGuardRuntime._ensure_namespace(namespace, "authguard")
         AuthGuardRuntime._ensure_namespace(config.MOCK_GITHUB_NAMESPACE, "mock-github")
+        issuer = CertificateRuntime.install(namespace)
         if not KubernetesImageManager.import_authguard():
             raise RuntimeError("isolated AuthGuard image is unavailable")
         if not KubernetesImageManager.import_authguard_web():
@@ -638,10 +698,11 @@ class AuthGuardRuntime:
             "jaeger": {"enabled": False},
             "prometheus": {"enabled": False},
             "global": {
+                "pki": {"issuerRef": issuer},
                 "authguard": {
                     "themeConfigMap": "authguard-theme-v1",
                     "themeRevision": "1",
-                }
+                },
             },
             "authguard-middleware": {
                 "enabled": True,
@@ -653,7 +714,10 @@ class AuthGuardRuntime:
                 "fullnameOverride": AUTHGUARD_NAME,
                 "secrets": {
                     "provider": "kubernetes",
-                    "kubernetes": {"existingSecret": secret_name},
+                    "kubernetes": {
+                        "authnSecretName": "authguard-authn-secrets",
+                        "authzSecretName": "authguard-authz-secrets",
+                    },
                 },
                 "redis_cluster": {
                     "enabled": True,
@@ -685,7 +749,9 @@ class AuthGuardRuntime:
                         "gateway": {
                             "create": True,
                             "name": GATEWAY_NAME,
-                            "listenerPort": GATEWAY_LISTENER_PORT,
+                            "httpPort": GATEWAY_HTTP_PORT,
+                            "tls": {"port": GATEWAY_LISTENER_PORT},
+                            "certs": {"ipAddresses": ["127.0.0.1", "::1"]},
                             "className": GATEWAY_CLASS,
                             "controllerName": GATEWAY_CONTROLLER,
                             "envoyDeploymentName": ENVOY_DATA_PLANE_NAME,
@@ -715,12 +781,12 @@ class AuthGuardRuntime:
                     },
                 },
                 "authguard": {
+                    "applications": {
+                        "flowgent": AuthGuardRuntime.application_registration()
+                    },
                     "authn": {
                         "enabled": True,
                         "replicaCount": 1,
-                        "applications": {
-                            "flowgent": AuthGuardRuntime.application_registration()
-                        },
                         "image": {
                             "repository": AUTHGUARD_IMAGE.rsplit(":", 1)[0],
                             "tag": AUTHGUARD_IMAGE.rsplit(":", 1)[1],
@@ -745,7 +811,7 @@ class AuthGuardRuntime:
                         "route": {
                             "enabled": True,
                             "hostnames": [APPLICATION_HOST, BROWSER_HOST],
-                            "console": {"enabled": False, "hostnames": []},
+                            "dashboard": {"enabled": False, "hostnames": []},
                         },
                     },
                     "authz": {
@@ -781,7 +847,12 @@ class AuthGuardRuntime:
                     "labels": {"flowgent.io/e2e-owner": config.RESOURCE_PREFIX},
                 },
                 "type": "Opaque",
-                "stringData": {"AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY": hmac_key},
+                "stringData": {
+                    "AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY": hmac_key,
+                    "AUTHGUARD_TOKEN_PUBLIC_KEY_BASE64": AuthGuardRuntime._secret_value(
+                        source_namespace, "AUTHGUARD_TOKEN_PUBLIC_KEY_BASE64"
+                    ),
+                },
             }
         )
         return ADAPTER_SECRET
@@ -879,6 +950,7 @@ class AuthGuardRuntime:
     @staticmethod
     def install_or_upgrade(release: str, namespace: str, values: dict) -> None:
         AuthGuardRuntime._reconcile_gateway_class(release, namespace)
+        CertificateRuntime.prepare(release, namespace, values)
         chart = str(config.HELM_CHART)
         with E2EProcessHelper.private_file(json.dumps(values)) as values_file:
             result = subprocess.run(
@@ -946,6 +1018,7 @@ class AuthGuardRuntime:
                 raise RuntimeError(
                     f"AuthGuard restart timed out for {resource}: {detail}"
                 )
+        CertificateRuntime.pin_gateway(namespace)
         print(f"  AuthGuard release ready: {namespace}/{release}")
 
     @staticmethod
@@ -962,6 +1035,8 @@ class AuthGuardRuntime:
         method: str = "GET",
         payload: dict | None = None,
         headers: dict | None = None,
+        *,
+        tls: bool = True,
     ):
         def response_body(response) -> dict:
             raw = response.read()
@@ -977,13 +1052,17 @@ class AuthGuardRuntime:
         if token:
             request_headers["Authorization"] = f"Bearer {token}"
         req = request.Request(
-            f"http://127.0.0.1:{port}{path}",
+            f"{'https' if tls else 'http'}://127.0.0.1:{port}{path}",
             data=body,
             method=method,
             headers=request_headers,
         )
         try:
-            with request.urlopen(req, timeout=20) as response:
+            with request.urlopen(
+                req,
+                timeout=20,
+                **({"context": CertificateRuntime.context()} if tls else {}),
+            ) as response:
                 return response.status, response.headers, response_body(response)
         except error.HTTPError as response:
             return response.code, response.headers, response_body(response)
@@ -994,14 +1073,17 @@ class AuthGuardRuntime:
         *,
         mock_port: int | None = None,
         credentials: tuple[str, str] | None = None,
+        invitation: dict | None = None,
+        account_namespace: str | None = None,
     ) -> tuple[str, str]:
         """Complete the real AS ceremony and S256 code exchange over a private tunnel."""
         opener = request.build_opener(
+            request.HTTPSHandler(context=CertificateRuntime.context()),
             type(
                 "NoRedirect",
                 (request.HTTPRedirectHandler,),
                 {"redirect_request": lambda *_: None},
-            )()
+            )(),
         )
         cookies = SimpleCookie()
 
@@ -1019,7 +1101,7 @@ class AuthGuardRuntime:
                 ),
             }
             req = request.Request(
-                f"http://127.0.0.1:{authn_port}{path}", data=body, headers=headers
+                f"https://127.0.0.1:{authn_port}{path}", data=body, headers=headers
             )
             try:
                 response = opener.open(req, timeout=20)
@@ -1037,22 +1119,65 @@ class AuthGuardRuntime:
                 return response.status, response.headers, document
 
         if credentials is not None:
+            if account_namespace is None:
+                raise RuntimeError("Password account requires its isolated namespace")
             username, password = credentials
-            status, _, ceremony = send(
-                "/auth/password/register",
-                payload={
-                    "login": username,
-                    "password": password,
-                    "displayName": ACCEPTANCE_DISPLAY_NAME,
-                },
-            )
-            if status == 409:
+            if invitation is None:
+                account = AuthGuardRuntime._existing_secret_data(
+                    account_namespace, ACCEPTANCE_SECRET
+                )
+                counter, proof = next_totp(
+                    account["totp-secret"], int(account.get("totp-counter", "0"))
+                )
                 status, _, ceremony = send(
                     "/auth/password/verify",
-                    payload={"login": username, "password": password},
+                    payload={"login": username, "password": password, "totp": proof},
                 )
-            if status != 200 or "accessToken" in ceremony:
-                raise RuntimeError(f"Password AS ceremony failed: HTTP {status}")
+                if status != 200:
+                    raise RuntimeError(f"Password AS login failed: HTTP {status}")
+                AuthGuardRuntime._apply_secret(
+                    account_namespace, ACCEPTANCE_SECRET, {"totp-counter": str(counter)}
+                )
+            else:
+                code = parse.parse_qs(
+                    parse.urlsplit(invitation["invitation_url"]).fragment
+                )["code"][0]
+                status, _, ceremony = send(
+                    "/auth/password/activation/challenge",
+                    payload={
+                        "code": code,
+                        "password": password,
+                        "displayName": ACCEPTANCE_DISPLAY_NAME,
+                    },
+                )
+                if (
+                    status != 200
+                    or not ceremony.get("secret")
+                    or ceremony.get("existingTotp")
+                ):
+                    raise RuntimeError(
+                        f"Account activation challenge failed: HTTP {status}"
+                    )
+                # Use the preceding valid counter so the browser can prove the next one.
+                counter = int(time.time()) // 30 - 1
+                status, _, activated = send(
+                    "/auth/password/activation/verify",
+                    payload={
+                        "challengeId": ceremony["challengeId"],
+                        "totp": totp(ceremony["secret"], counter),
+                    },
+                )
+                if (
+                    status != 200
+                    or "accessToken" in activated
+                    or "access_token" in activated
+                ):
+                    raise RuntimeError(f"Account activation failed: HTTP {status}")
+                AuthGuardRuntime._apply_secret(
+                    account_namespace,
+                    ACCEPTANCE_SECRET,
+                    {"totp-secret": ceremony["secret"], "totp-counter": str(counter)},
+                )
         else:
             status, _, connection = send("/auth/federation/oauth2/github/connect")
             if status != 200 or mock_port is None:
@@ -1135,10 +1260,43 @@ class AuthGuardRuntime:
     @staticmethod
     def _standalone_login(namespace: str) -> tuple[str, str]:
         credentials = AuthGuardRuntime._ensure_acceptance_credentials(namespace)
+        account = AuthGuardRuntime._existing_secret_data(namespace, ACCEPTANCE_SECRET)
+        if account.get("totp-secret"):
+            with AuthGuardRuntime._forward(
+                namespace, f"{AUTHGUARD_NAME}-authn", 8082
+            ) as port:
+                try:
+                    return AuthGuardRuntime._browser_login(
+                        port, credentials=credentials, account_namespace=namespace
+                    )
+                except RuntimeError as failure:
+                    if str(failure) != "Password AS login failed: HTTP 401":
+                        raise
+        api_key = AuthGuardRuntime._secret_value(
+            namespace, "AUTHGUARD__AUTHZ__API__TOKEN"
+        )
+        with AuthGuardRuntime._forward(namespace, AUTHGUARD_NAME, 9090) as admin_port:
+            status, _, invitation = AuthGuardRuntime._api(
+                admin_port,
+                "/api/v1/principal-invitations",
+                api_key,
+                method="POST",
+                payload={
+                    "email": credentials[0],
+                    "display_name": ACCEPTANCE_DISPLAY_NAME,
+                },
+            )
+            if status != 201:
+                raise RuntimeError(f"Acceptance invitation failed: HTTP {status}")
         with AuthGuardRuntime._forward(
             namespace, f"{AUTHGUARD_NAME}-authn", 8082
         ) as port:
-            return AuthGuardRuntime._browser_login(port, credentials=credentials)
+            return AuthGuardRuntime._browser_login(
+                port,
+                credentials=credentials,
+                invitation=invitation,
+                account_namespace=namespace,
+            )
 
     @staticmethod
     def _install_policy(
@@ -1163,7 +1321,7 @@ class AuthGuardRuntime:
                 {
                     "text": name,
                     "kinds": ["GROUP"],
-                    "provider_ids": ["e2e-flowgent-corporate-ldap"],
+                    "provider_ids": ["ldap"],
                     "per_provider_limit": 20,
                     "cursors": {},
                 },
@@ -1229,7 +1387,7 @@ class AuthGuardRuntime:
                         "methods": action_methods,
                         "hosts": [],
                         "path": f"/api/v1/{{namespace}}/{suffix}",
-                        "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{{namespace}}/{urn_suffix}",
+                        "resource_urn": f"urn:iam:prod:global:flowgent:example-corp:namespace/{{namespace}}/{urn_suffix}",
                         "parent_urns": [],
                     }
                 )
@@ -1272,14 +1430,14 @@ class AuthGuardRuntime:
                 "action_ids": ["flowgent.api.read"],
             },
         ]
-        tenant_scope = "urn:iam:prod:flowgent:global:example-corp:namespace/**"
+        tenant_scope = "urn:iam:prod:global:flowgent:example-corp:namespace/**"
         bindings = [
             {
                 "id": "019c3a51-0000-7000-8000-000000000006",
                 "principal_id": github_principal_id,
                 "role_id": "019c3a51-0000-7000-8000-000000000001",
                 "effect": "ALLOW",
-                "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{config.NAMESPACE_ID}/**",
+                "resource_urn": f"urn:iam:prod:global:flowgent:example-corp:namespace/{config.NAMESPACE_ID}/**",
                 "conditions": {},
             },
             {
@@ -1287,7 +1445,7 @@ class AuthGuardRuntime:
                 "principal_id": github_principal_id,
                 "role_id": "019c3a51-0000-7000-8000-000000000001",
                 "effect": "DENY",
-                "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{config.NAMESPACE_ID}/agent-graphs/security-autonomy-fixer/**",
+                "resource_urn": f"urn:iam:prod:global:flowgent:example-corp:namespace/{config.NAMESPACE_ID}/agent-graphs/security-autonomy-fixer/**",
                 "conditions": {},
             },
             {
@@ -1303,7 +1461,7 @@ class AuthGuardRuntime:
                 "principal_id": group_principals["security-automation-owners"],
                 "role_id": "019c3a51-0000-7000-8000-000000000002",
                 "effect": "ALLOW",
-                "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{config.NAMESPACE_ID}/**",
+                "resource_urn": f"urn:iam:prod:global:flowgent:example-corp:namespace/{config.NAMESPACE_ID}/**",
                 "conditions": {},
             },
             {
@@ -1311,7 +1469,7 @@ class AuthGuardRuntime:
                 "principal_id": group_principals["emea-appsec"],
                 "role_id": "019c3a51-0000-7000-8000-000000000003",
                 "effect": "ALLOW",
-                "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{config.NAMESPACE_ID}/**",
+                "resource_urn": f"urn:iam:prod:global:flowgent:example-corp:namespace/{config.NAMESPACE_ID}/**",
                 "conditions": {},
             },
             {
@@ -1339,7 +1497,7 @@ class AuthGuardRuntime:
                     "role_id": "019c3a51-0000-7000-8000-000000000001",
                     "effect": "ALLOW",
                     "resource_urn": (
-                        "urn:iam:prod:flowgent:global:example-corp:namespace/"
+                        "urn:iam:prod:global:flowgent:example-corp:namespace/"
                         f"{config.NAMESPACE_ID}/**"
                     ),
                     "conditions": {},
@@ -1452,6 +1610,7 @@ class AuthGuardRuntime:
                     internal_api_port,
                     f"/api/v1/{config.NAMESPACE_ID}/agent-graphs/security-autonomy-fixer",
                     "",
+                    tls=False,
                 )
                 if status != 200:
                     raise RuntimeError(
@@ -1480,6 +1639,14 @@ class AuthGuardRuntime:
         with AuthGuardRuntime._forward(
             namespace, service.strip(), GATEWAY_LISTENER_PORT
         ) as gateway_port:
+            if verify_resource_scope:
+                CertificateRuntime.verify_gateway(
+                    namespace,
+                    service.strip(),
+                    APPLICATION_HOST,
+                    GATEWAY_LISTENER_PORT,
+                    GATEWAY_HTTP_PORT,
+                )
             status, _, metadata = AuthGuardRuntime._api(
                 gateway_port,
                 "/.well-known/authn.json",
@@ -1492,11 +1659,11 @@ class AuthGuardRuntime:
                     f"AuthN Application metadata failed: HTTP {status} application={application}"
                 )
             standalone = metadata.get("standalone", {})
-            if not standalone.get("password", {}).get("enabled") or standalone.get(
+            if not standalone.get("password", {}).get("enabled") or not standalone.get(
                 "password", {}
             ).get("totp", {}).get("enabled"):
                 raise RuntimeError(
-                    "acceptance login metadata must enable password and omit TOTP: "
+                    "acceptance login metadata must enable password and TOTP: "
                     f"{standalone}"
                 )
             status, _, _ = AuthGuardRuntime._api(

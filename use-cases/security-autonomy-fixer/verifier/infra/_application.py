@@ -310,6 +310,7 @@ class FlowgentRuntime:
             releases=(
                 (release, namespace),
                 (config.AUTHGUARD_RELEASE_NAME, config.AUTHGUARD_NAMESPACE),
+                (f"{config.RESOURCE_PREFIX}-cert-manager", config.AUTHGUARD_NAMESPACE),
             ),
             namespaces=(*config.K8S_MANAGED_NAMESPACES, namespace),
         )
@@ -909,6 +910,7 @@ class FlowgentRuntime:
             AuthGuardDeployer,
         )
         from verifier.infra._postgres import PgvectorRuntime
+        from verifier.infra._certificates import CertificateRuntime
 
         pg_host = PgvectorRuntime.service_fqdn()
         pg_port = "5432"
@@ -1046,7 +1048,7 @@ class FlowgentRuntime:
             # unauthenticated trusted listener. Public traffic enters through
             # Envoy; direct Web access still fails closed in the Go adapter.
             "--set-string",
-            f"web.apiUpstream=http://{release}-apiserver:9999",
+            f"web.apiUpstream=https://{release}-apiserver.{namespace}.svc.cluster.local:9999",
             "--set",
             "controller.replicas=1",
             "--set",
@@ -1072,7 +1074,7 @@ class FlowgentRuntime:
             "--set",
             f"apiserver.route.gatewayNamespace={config.AUTHGUARD_NAMESPACE}",
             "--set",
-            "apiserver.route.sectionName=http",
+            "apiserver.route.sectionName=https",
             "--set",
             f"apiserver.route.hostnames[0]={APPLICATION_HOST}",
             "--set",
@@ -1088,7 +1090,7 @@ class FlowgentRuntime:
             "--set",
             f"web.route.gatewayNamespace={config.AUTHGUARD_NAMESPACE}",
             "--set",
-            "web.route.sectionName=http",
+            "web.route.sectionName=https",
             "--set",
             f"web.route.hostnames[0]={APPLICATION_HOST}",
             "--set",
@@ -1102,6 +1104,17 @@ class FlowgentRuntime:
                 str(config.USE_CASE_DIR / "verifier/infra/_gateway_post_renderer.py"),
             ]
         )
+        cmd.extend([
+            "--set", "application.tls.enabled=true",
+            "--set", f"global.pki.issuerRef.name={CertificateRuntime.ISSUER}",
+            "--set", "global.pki.issuerRef.kind=ClusterIssuer",
+            "--set", "global.pki.issuerRef.group=cert-manager.io",
+        ])
+        CertificateRuntime.prepare(release, namespace, {
+            "application": {"tls": {"enabled": True}},
+            "global": {"pki": {"issuerRef": {
+                "name": CertificateRuntime.ISSUER, "kind": "ClusterIssuer", "group": "cert-manager.io"}}},
+        })
         profile = FlowgentRuntime.telemetry_profile()
         with E2EProcessHelper.private_file(
             json.dumps({"runtime": {"flowgent-config": profile}})
@@ -1316,11 +1329,11 @@ class FlowgentRuntime:
                     namespace,
                     pod_name,
                     "--",
-                    "wget",
-                    "-q",
-                    "-O",
-                    "-",
-                    "http://localhost:9999/_/healthz",
+                    "curl",
+                    "-fsS",
+                    "--cacert",
+                    "/run/secret/flowgent/tls/ca.crt",
+                    "https://127.0.0.1:9999/_/healthz",
                 ],
                 timeout=15,
             )

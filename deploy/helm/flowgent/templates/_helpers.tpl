@@ -75,6 +75,11 @@ app.kubernetes.io/instance: {{ .Release.Name }}
     secretKeyRef:
       name: {{ required "authguard-middleware.adapter.existingSecret is required when AuthGuard integration is enabled" $middleware.adapter.existingSecret | quote }}
       key: {{ $middleware.adapter.hmacKey | quote }}
+- name: AUTHGUARD__SDK__AUTHZ__TOKEN_PUBLIC_KEY_BASE64
+  valueFrom:
+    secretKeyRef:
+      name: {{ $middleware.adapter.existingSecret | quote }}
+      key: {{ $middleware.adapter.tokenPublicKey | quote }}
 {{- end }}
 {{- end }}
 

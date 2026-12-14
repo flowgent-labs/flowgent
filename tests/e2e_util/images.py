@@ -56,12 +56,12 @@ class E2EImagesDefinitions:
             MIRROR + "rancher_mirrored-library-busybox:1.37.0",
         ),
         "authguard": (
-            "ghcr.io/wl4g/authguard:2.3.7",
-            MIRROR + "ghcr.io_wl4g_authguard:2.3.7",
+            "ghcr.io/wl4g/authguard:4.0.2",
+            MIRROR + "ghcr.io_wl4g_authguard:4.0.2",
         ),
         "authguard-web": (
-            "ghcr.io/wl4g/authguard-web:2.3.7",
-            MIRROR + "ghcr.io_wl4g_authguard-web:2.3.7",
+            "ghcr.io/wl4g/authguard-web:4.0.2",
+            MIRROR + "ghcr.io_wl4g_authguard-web:4.0.2",
         ),
         "envoy-gateway": (
             "docker.io/envoyproxy/gateway:v1.9.0",
@@ -76,6 +76,12 @@ class E2EImagesDefinitions:
             MIRROR + "python:3.12-slim-bookworm",
         ),
     }
+
+    for _component in ("controller", "webhook", "cainjector", "startupapicheck"):
+        MATRIX[f"cert-manager-{_component}"] = (
+            f"quay.io/jetstack/cert-manager-{_component}:v1.21.3",
+            MIRROR + f"jetstack_cert-manager-{_component}:v1.21.3",
+        )
 
     # Source: https://hub.docker.com/r/anzaxyz/agave/tags (v3.1.14).
     MATRIX.update(
@@ -123,8 +129,8 @@ class E2EImagesDefinitions:
     LOCAL_IMAGES = {
         "flowgent": "localhost/flowgent:latest",
         "flowgent-web": "localhost/flowgent-web:latest",
-        "authguard-local": "localhost/e2e-flowgent-authguard:2.3.7",
-        "authguard-web-local": "localhost/e2e-flowgent-authguard-web:2.3.7",
+        "authguard-local": "localhost/e2e-flowgent-authguard:4.0.2",
+        "authguard-web-local": "localhost/e2e-flowgent-authguard-web:4.0.2",
         "autotest-github": "localhost/e2e-autotest-github:dev",
         "autotest-sonarqube-mcp": "localhost/e2e-autotest-sonarqube-mcp:dev",
     }

@@ -13,12 +13,14 @@ import hashlib
 import hmac
 import json
 import os
-import subprocess
 import time
 import uuid
 from typing import Any
 
-from verifier.infra._authguard import AUTH_SECRET
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+from verifier.infra._authguard import AUTH_SECRET, AuthGuardRuntime
 from util.constant import E2EOtherDefinitions as config
 from util.report import VerificationResult
 
@@ -39,54 +41,70 @@ class E2ES25A2AProtocolVerifier(BaseVerifier):
         return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
     @staticmethod
-    def _authguard_context() -> str:
-        signing_key = os.getenv(
-            "AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY", ""
-        )
-        if not signing_key:
-            result = subprocess.run(
-                [
-                    "kubectl",
-                    "get",
-                    "secret",
-                    AUTH_SECRET,
-                    "-n",
-                    config.AUTHGUARD_NAMESPACE,
-                    "-o",
-                    "jsonpath={.data.AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY}",
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=20,
+    def _gateway_headers() -> dict[str, str]:
+        # This scenario reaches the A2A Service directly. The isolated E2E
+        # AuthGuard deployment supplies the two signing keys for its fixture.
+        if os.getenv("FLOWGENT_E2E_DEPLOYER") == "docker":
+            from verifier.infra._docker import STATE_DIR
+
+            fixture = dict(
+                line.split("=", 1)
+                for line in (STATE_DIR / "authz.env").read_text().splitlines()
             )
-            signing_key = base64.b64decode(result.stdout).decode()
+            signing_key = fixture["AG_AUTHZ_SCOPE_CONTEXT_HMAC_KEY"]
+            gateway_key = fixture["AG_AUTHN_RESIGN_PRIVATE_KEY_BASE64"]
+        else:
+            fixture = AuthGuardRuntime._existing_secret_data(
+                config.AUTHGUARD_NAMESPACE, AUTH_SECRET
+            )
+            signing_key = fixture["AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY"]
+            gateway_key = fixture["AUTHGUARD_RESIGN_PRIVATE_KEY_BASE64"]
+        encode = E2ES25A2AProtocolVerifier._b64url
+        principal = "principal-e2e-a2a"
         now = int(time.time())
+        expires = now + 900
         access_context = {
-            "version": 3,
-            "principal_id": "principal-e2e-a2a",
+            "version": 4,
+            "principal_id": principal,
             "action": "flowgent.api.operate",
             "resource_urn": (
-                f"urn:iam:prod:flowgent:global:example-corp:namespace/{NAMESPACE}/a2a"
+                f"urn:iam:prod:global:flowgent:example-corp:namespace/{NAMESPACE}/a2a"
             ),
             "allow_resource_urns": [
-                f"urn:iam:prod:flowgent:global:example-corp:namespace/{NAMESPACE}/**"
+                f"urn:iam:prod:global:flowgent:example-corp:namespace/{NAMESPACE}/**"
             ],
             "deny_resource_urns": [],
             "policy_revision": 1,
             "issued_at_epoch_seconds": now,
-            "expires_at_epoch_seconds": now + 900,
+            "expires_at_epoch_seconds": expires,
         }
-        encoded = E2ES25A2AProtocolVerifier._b64url(
+        scope = "agctx1." + encode(
             json.dumps(access_context, separators=(",", ":")).encode()
         )
-        signing_input = f"agctx1.{encoded}"
-        signature = E2ES25A2AProtocolVerifier._b64url(
+        scope_signature = encode(
             hmac.new(
-                signing_key.encode(), signing_input.encode(), hashlib.sha256
+                signing_key.encode(), scope.encode(), hashlib.sha256
             ).digest()
         )
-        return f"{signing_input}.{signature}"
+        claims = {
+            "iss": "authguard-authz",
+            "aud": "flowgent",
+            "sub": principal,
+            "principal_id": principal,
+            "authguardOrigin": True,
+            "exp": expires,
+        }
+        token = encode(b'{"alg":"RS256"}') + "." + encode(json.dumps(claims).encode())
+        private_key = serialization.load_pem_private_key(
+            base64.b64decode(gateway_key), password=None
+        )
+        token_signature = encode(
+            private_key.sign(token.encode(), padding.PKCS1v15(), hashes.SHA256())
+        )
+        return {
+            "x-authguard-context": f"{scope}.{scope_signature}",
+            "Authorization": f"Bearer {token}.{token_signature}",
+        }
 
     @staticmethod
     def _result_payload(task: dict) -> Any:
@@ -170,9 +188,23 @@ class E2ES25A2AProtocolVerifier(BaseVerifier):
     def _verify_scenario():
         print("  Scenario 25: standard A2A JSON-RPC + real GraphRun")
 
-        SESSION.headers["x-authguard-context"] = (
-            E2ES25A2AProtocolVerifier._authguard_context()
+        headers = E2ES25A2AProtocolVerifier._gateway_headers()
+        rejected = SESSION.post(
+            A2A,
+            headers={
+                "x-authguard-context": headers["x-authguard-context"],
+                "Authorization": None,
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": "unsigned",
+                "method": "tasks/get",
+                "params": {"id": "fixture"},
+            },
+            timeout=5,
         )
+        assert rejected.status_code == 401, "A2A accepted a context without a gateway token"
+        SESSION.headers.update(headers)
 
         health = SESSION.get(f"{A2A}/_/healthz", timeout=5)
         assert health.status_code == 200, f"A2A health failed: {health.status_code}"

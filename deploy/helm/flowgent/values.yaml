@@ -16,6 +16,9 @@ global:
 # Flowgent upgrades cannot create, upgrade, or delete middleware resources.
 application:
   enabled: true
+  # Enable for verified Gateway-to-business transport; share global.pki.issuerRef.
+  tls:
+    enabled: false
 
 # ═══════════════════════════════════════════════════════════════
 # Middleware — enabled=true deploys as part of this chart.
@@ -298,6 +301,11 @@ runtime:
       host: "0.0.0.0"
       port: {{ .Values.apiserver.service.restPort }}
       internal_port: {{ .Values.apiserver.service.internalPort }}
+      {{- if .Values.application.tls.enabled }}
+      tls:
+        certificate_file: /run/secret/flowgent/tls/tls.crt
+        private_key_file: /run/secret/flowgent/tls/tls.key
+      {{- end }}
       shutdown_timeout: "15s"
     a2a:
       enabled: {{ .Values.a2a.enabled }}
@@ -332,7 +340,6 @@ runtime:
     authguard_adapter:
       {{- $middleware := index .Values "authguard-middleware" }}
       enabled: {{ or $middleware.enabled $middleware.adapter.enabled }}
-      partition: {{ $middleware.adapter.resource.partition | quote }}
       service: {{ $middleware.adapter.resource.service | quote }}
       region: {{ $middleware.adapter.resource.region | quote }}
       tenant: {{ $middleware.adapter.resource.tenant | quote }}
@@ -655,8 +662,8 @@ authguard-middleware:
     enabled: false
     existingSecret: ""           # key must contain a random value of at least 32 bytes
     hmacKey: AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY
+    tokenPublicKey: AUTHGUARD_TOKEN_PUBLIC_KEY_BASE64
     resource:
-      partition: prod
       service: flowgent
       region: global
       tenant: example-corp
@@ -683,23 +690,23 @@ authguard-middleware:
         name: flowgent-authn
         hostnames: [flowgent.wl4g.com]
   authguard:
+    applications:
+      flowgent:
+        hosts: [flowgent.wl4g.com]
+        display_name: Flowgent
+        logo: /auth/assets/themes/custom/flowgent.svg
+        theme:
+          id: flowgent
+          stylesheet: /auth/assets/themes/custom/flowgent.css
+        return_uris: [https://flowgent.wl4g.com/**]
     authn:
       enabled: true
-      applications:
-        flowgent:
-          hosts: [flowgent.wl4g.com]
-          displayName: Flowgent
-          logo: /auth/assets/themes/custom/flowgent.svg
-          theme:
-            id: flowgent
-            stylesheet: /auth/assets/themes/custom/flowgent.css
-          returnUris: [https://flowgent.wl4g.com/**]
     web:
       enabled: true
       route:
         enabled: true
         hostnames: [flowgent.wl4g.com]
-        console:
+        dashboard:
           enabled: false
           hostnames: []
     authz:

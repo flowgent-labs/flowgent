@@ -519,6 +519,7 @@ class E2EKubernetesCleaner:
         "clusterrolebindings.rbac.authorization.k8s.io",
         "clusterroles.rbac.authorization.k8s.io",
         "gatewayclasses.gateway.networking.k8s.io",
+        "clusterissuers.cert-manager.io",
     )
     _SKIPPED_NAMESPACED_RESOURCES = {
         "events",

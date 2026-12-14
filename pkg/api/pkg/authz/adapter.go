@@ -41,7 +41,6 @@ func NewAdapter(cfg config.AuthGuardAdapterConfig) (*Adapter, error) {
 		return adapter, nil
 	}
 
-	partition := defaultValue(cfg.Partition, "prod")
 	service := defaultValue(cfg.Service, "flowgent")
 	region := defaultValue(cfg.Region, "global")
 	tenant := strings.TrimSpace(cfg.Tenant)
@@ -53,9 +52,12 @@ func NewAdapter(cfg config.AuthGuardAdapterConfig) (*Adapter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("configure AuthGuard access-context resolver: %w", err)
 	}
-	adapter.filter = guardauthz.NewAuthguardAuthzClient(resolver).ForAccessFilter()
+	client, err := guardauthz.NewAuthguardAuthzClient(resolver).ForApplication("flowgent")
+	if err != nil {
+		return nil, fmt.Errorf("configure AuthGuard gateway token verifier: %w", err)
+	}
+	adapter.filter = client.ForAccessFilter()
 	adapter.mapping = guardmodel.ResourceSQLMapping{
-		Partition: guardmodel.ConstSegment(partition),
 		Service:   guardmodel.ConstSegment(service),
 		Region:    guardmodel.ConstSegment(region),
 		Tenant:    guardmodel.ConstSegment(tenant),

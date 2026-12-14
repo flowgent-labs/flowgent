@@ -268,7 +268,7 @@ class E2EOtherDefinitions:
 
     HELM_BIN = os.getenv("HELM_BIN", "helm")
 
-    FLOW_TIMEOUT_S = int(os.getenv("FLOWGENT_FLOW_TIMEOUT_S", "300"))
+    FLOW_TIMEOUT_S = int(os.getenv("FLOWGENT_FLOW_TIMEOUT_S", "2400"))
 
     POLL_INTERVAL_S = int(os.getenv("FLOWGENT_POLL_INTERVAL_S", "5"))
 

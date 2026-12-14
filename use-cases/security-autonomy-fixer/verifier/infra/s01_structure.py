@@ -348,7 +348,7 @@ class E2ES01StructureVerifier(BaseVerifier):
             raise AssertionError(
                 "AuthGuard's protected Flowgent route must be scoped to /api/"
             )
-        if "web.apiUpstream=http://{release}-apiserver:9999" not in deployer:
+        if "web.apiUpstream=https://{release}-apiserver.{namespace}.svc.cluster.local:9999" not in deployer:
             raise AssertionError(
                 "Web must proxy API calls to the protected external listener"
             )
@@ -363,7 +363,7 @@ class E2ES01StructureVerifier(BaseVerifier):
         compose = (E2E_DIR / "deploy/flowgent/docker-compose.yaml").read_text(
             encoding="utf-8"
         )
-        if "FLOWGENT_API_UPSTREAM: http://flowgent:9999" not in compose:
+        if "FLOWGENT_API_UPSTREAM: https://flowgent:9999" not in compose:
             raise AssertionError(
                 "Docker Web must proxy API calls to the protected external listener"
             )

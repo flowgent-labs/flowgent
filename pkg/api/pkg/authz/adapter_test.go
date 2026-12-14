@@ -2,6 +2,14 @@ package authz
 
 import (
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -27,15 +35,15 @@ func TestDisabledAdapterUsesDummyScope(t *testing.T) {
 }
 
 func TestAdapterCompilesNamespaceScope(t *testing.T) {
-	t.Setenv("AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY", testSigningKey)
+	configureGateway(t)
 	adapter, err := NewAdapter(config.AuthGuardAdapterConfig{Enabled: true, Tenant: "example-corp"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	accessContext := guardmodel.NewAccessContext(
 		"github:alice", ActionRead,
-		"urn:iam:prod:flowgent:global:example-corp:namespace/security-fixer/graph/demo",
-		[]string{"urn:iam:prod:flowgent:global:example-corp:namespace/security-fixer/**"},
+		"urn:iam:prod:global:flowgent:example-corp:namespace/security-fixer/graph/demo",
+		[]string{"urn:iam:prod:global:flowgent:example-corp:namespace/security-fixer/**"},
 		nil, 7, time.Minute,
 	)
 	encodedContext, err := guardutil.EncodeAccessContext(accessContext)
@@ -48,6 +56,7 @@ func TestAdapterCompilesNamespaceScope(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set(guardutil.AccessContextHeader, encoded)
+	req.Header.Set("Authorization", gatewayToken(t, "github:alice", "flowgent", time.Now().Add(time.Minute)))
 	recorder := httptest.NewRecorder()
 	adapter.Middleware(scopeRecorder(t, `"namespace_id" = ?`, []any{"security-fixer"})).ServeHTTP(recorder, req)
 	if recorder.Code != http.StatusOK {
@@ -56,15 +65,15 @@ func TestAdapterCompilesNamespaceScope(t *testing.T) {
 }
 
 func TestAdapterCompilesExactRepositoryResourceScope(t *testing.T) {
-	t.Setenv("AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY", testSigningKey)
+	configureGateway(t)
 	adapter, err := NewAdapter(config.AuthGuardAdapterConfig{Enabled: true, Tenant: "example-corp"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	accessContext := guardmodel.NewAccessContext(
 		"github:alice", ActionRead,
-		"urn:iam:prod:flowgent:global:example-corp:namespace/security-fixer/agent-graphs/graph-a",
-		[]string{"urn:iam:prod:flowgent:global:example-corp:namespace/security-fixer/agent-graphs/graph-a/**"},
+		"urn:iam:prod:global:flowgent:example-corp:namespace/security-fixer/agent-graphs/graph-a",
+		[]string{"urn:iam:prod:global:flowgent:example-corp:namespace/security-fixer/agent-graphs/graph-a/**"},
 		nil, 8, time.Minute,
 	)
 	encoded, err := guardutil.SignAccessContext(accessContext, testSigningKey)
@@ -73,6 +82,7 @@ func TestAdapterCompilesExactRepositoryResourceScope(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/security-fixer/agent-graphs/graph-a", nil)
 	req.Header.Set(guardutil.AccessContextHeader, encoded)
+	req.Header.Set("Authorization", gatewayToken(t, "github:alice", "flowgent", time.Now().Add(time.Minute)))
 	recorder := httptest.NewRecorder()
 	adapter.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scope := storage.FlowgentSqlScopeForResources(r.Context(), storage.ResourcePath(
@@ -93,15 +103,15 @@ func TestAdapterCompilesExactRepositoryResourceScope(t *testing.T) {
 }
 
 func TestAdapterRepositoryResourceMismatchFailsClosed(t *testing.T) {
-	t.Setenv("AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY", testSigningKey)
+	configureGateway(t)
 	adapter, err := NewAdapter(config.AuthGuardAdapterConfig{Enabled: true, Tenant: "example-corp"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	accessContext := guardmodel.NewAccessContext(
 		"github:alice", ActionRead,
-		"urn:iam:prod:flowgent:global:example-corp:namespace/security-fixer/agent-graphs/graph-a",
-		[]string{"urn:iam:prod:flowgent:global:example-corp:namespace/security-fixer/agent-graphs/graph-a/**"},
+		"urn:iam:prod:global:flowgent:example-corp:namespace/security-fixer/agent-graphs/graph-a",
+		[]string{"urn:iam:prod:global:flowgent:example-corp:namespace/security-fixer/agent-graphs/graph-a/**"},
 		nil, 9, time.Minute,
 	)
 	encoded, err := guardutil.SignAccessContext(accessContext, testSigningKey)
@@ -110,6 +120,7 @@ func TestAdapterRepositoryResourceMismatchFailsClosed(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/security-fixer/agent-graphs/graph-a", nil)
 	req.Header.Set(guardutil.AccessContextHeader, encoded)
+	req.Header.Set("Authorization", gatewayToken(t, "github:alice", "flowgent", time.Now().Add(time.Minute)))
 	recorder := httptest.NewRecorder()
 	adapter.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scope := storage.FlowgentSqlScopeForResources(r.Context(), storage.ResourcePath(
@@ -137,16 +148,16 @@ func TestAdapterRepositoryScopeFiltersDeniedResource(t *testing.T) {
 		}
 	}
 
-	t.Setenv("AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY", testSigningKey)
+	configureGateway(t)
 	adapter, err := NewAdapter(config.AuthGuardAdapterConfig{Enabled: true, Tenant: "example-corp"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	accessContext := guardmodel.NewAccessContext(
 		"github:alice", ActionRead,
-		"urn:iam:prod:flowgent:global:example-corp:namespace/security-fixer/agent-graphs",
-		[]string{"urn:iam:prod:flowgent:global:example-corp:namespace/security-fixer/**"},
-		[]string{"urn:iam:prod:flowgent:global:example-corp:namespace/security-fixer/agent-graphs/graph-b/**"},
+		"urn:iam:prod:global:flowgent:example-corp:namespace/security-fixer/agent-graphs",
+		[]string{"urn:iam:prod:global:flowgent:example-corp:namespace/security-fixer/**"},
+		[]string{"urn:iam:prod:global:flowgent:example-corp:namespace/security-fixer/agent-graphs/graph-b/**"},
 		10, time.Minute,
 	)
 	encoded, err := guardutil.SignAccessContext(accessContext, testSigningKey)
@@ -155,6 +166,7 @@ func TestAdapterRepositoryScopeFiltersDeniedResource(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/security-fixer/agent-graphs", nil)
 	req.Header.Set(guardutil.AccessContextHeader, encoded)
+	req.Header.Set("Authorization", gatewayToken(t, "github:alice", "flowgent", time.Now().Add(time.Minute)))
 	recorder := httptest.NewRecorder()
 	adapter.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		page, err := repository.Select(r.Context(), "security-fixer", entities.PageRequest{Page: 1, Size: 20})
@@ -172,7 +184,7 @@ func TestAdapterRepositoryScopeFiltersDeniedResource(t *testing.T) {
 }
 
 func TestEnabledAdapterRejectsMissingContext(t *testing.T) {
-	t.Setenv("AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY", testSigningKey)
+	configureGateway(t)
 	adapter, err := NewAdapter(config.AuthGuardAdapterConfig{Enabled: true, Tenant: "example-corp"})
 	if err != nil {
 		t.Fatal(err)
@@ -187,15 +199,15 @@ func TestEnabledAdapterRejectsMissingContext(t *testing.T) {
 }
 
 func TestAdapterRejectsActionMismatch(t *testing.T) {
-	t.Setenv("AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY", testSigningKey)
+	configureGateway(t)
 	adapter, err := NewAdapter(config.AuthGuardAdapterConfig{Enabled: true, Tenant: "example-corp"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	accessContext := guardmodel.NewAccessContext(
 		"github:alice", ActionRead,
-		"urn:iam:prod:flowgent:global:example-corp:namespace/security-fixer/agent-graphs/demo",
-		[]string{"urn:iam:prod:flowgent:global:example-corp:namespace/security-fixer/**"},
+		"urn:iam:prod:global:flowgent:example-corp:namespace/security-fixer/agent-graphs/demo",
+		[]string{"urn:iam:prod:global:flowgent:example-corp:namespace/security-fixer/**"},
 		nil, 7, time.Minute,
 	)
 	encoded, err := guardutil.SignAccessContext(accessContext, testSigningKey)
@@ -204,6 +216,7 @@ func TestAdapterRejectsActionMismatch(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodDelete, "/api/v1/security-fixer/agent-graphs/demo", nil)
 	req.Header.Set(guardutil.AccessContextHeader, encoded)
+	req.Header.Set("Authorization", gatewayToken(t, "github:alice", "flowgent", time.Now().Add(time.Minute)))
 	recorder := httptest.NewRecorder()
 	adapter.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Fatal("action mismatch reached protected handler")
@@ -224,13 +237,14 @@ func TestInternalMiddlewareUsesDummySDKScope(t *testing.T) {
 }
 
 func TestAdapterRejectsInvalidContext(t *testing.T) {
-	t.Setenv("AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY", testSigningKey)
+	configureGateway(t)
 	adapter, err := NewAdapter(config.AuthGuardAdapterConfig{Enabled: true, Tenant: "example-corp"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set(guardutil.AccessContextHeader, "invalid")
+	req.Header.Set("Authorization", gatewayToken(t, "github:alice", "flowgent", time.Now().Add(time.Minute)))
 	recorder := httptest.NewRecorder()
 	adapter.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Fatal("invalid context reached handler")
@@ -257,4 +271,71 @@ func scopeRecorder(t *testing.T, wantWhere string, wantArgs []any) http.Handler 
 		}
 		w.WriteHeader(http.StatusOK)
 	})
+}
+
+var testGatewayKey = func() *rsa.PrivateKey {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		panic(err)
+	}
+	return key
+}()
+
+func configureGateway(t *testing.T) {
+	t.Helper()
+	t.Setenv("AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY", testSigningKey)
+	public, err := x509.MarshalPKIXPublicKey(&testGatewayKey.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AUTHGUARD__SDK__AUTHZ__TOKEN_PUBLIC_KEY_BASE64", base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: public})))
+}
+
+func gatewayToken(t *testing.T, principal, audience string, expires time.Time) string {
+	t.Helper()
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	claims, err := json.Marshal(map[string]any{"iss": "authguard-authz", "sub": principal, "principal_id": principal, "authguardOrigin": true, "aud": audience, "exp": expires.Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsigned := header + "." + base64.RawURLEncoding.EncodeToString(claims)
+	digest := sha256.Sum256([]byte(unsigned))
+	signature, err := rsa.SignPKCS1v15(rand.Reader, testGatewayKey, crypto.SHA256, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "Bearer " + unsigned + "." + base64.RawURLEncoding.EncodeToString(signature)
+}
+
+func TestAdapterRejectsUnboundGatewayToken(t *testing.T) {
+	configureGateway(t)
+	adapter, err := NewAdapter(config.AuthGuardAdapterConfig{Enabled: true, Tenant: "example-corp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accessContext := guardmodel.NewAccessContext("github:alice", ActionRead,
+		"urn:iam:prod:global:flowgent:example-corp:namespace/security-fixer/agent-graphs",
+		[]string{"urn:iam:prod:global:flowgent:example-corp:namespace/security-fixer/**"}, nil, 1, time.Minute)
+	encoded, err := guardutil.SignAccessContext(accessContext, testSigningKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, token := range map[string]string{
+		"missing": "", "malformed": "Bearer invalid",
+		"wrong audience":     gatewayToken(t, "github:alice", "another-service", time.Now().Add(time.Minute)),
+		"expired":            gatewayToken(t, "github:alice", "flowgent", time.Now().Add(-time.Minute)),
+		"wrong principal":    gatewayToken(t, "github:bob", "flowgent", time.Now().Add(time.Minute)),
+		"tampered signature": gatewayToken(t, "github:alice", "flowgent", time.Now().Add(time.Minute)) + "invalid",
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/security-fixer/agent-graphs", nil)
+			req.Header.Set(guardutil.AccessContextHeader, encoded)
+			req.Header.Set("Authorization", token)
+			recorder := httptest.NewRecorder()
+			adapter.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("unbound token reached handler") })).ServeHTTP(recorder, req)
+			if recorder.Code != http.StatusUnauthorized {
+				t.Fatalf("status=%d", recorder.Code)
+			}
+		})
+	}
 }

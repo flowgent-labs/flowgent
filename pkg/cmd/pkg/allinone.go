@@ -22,6 +22,7 @@ import (
 	handler "github.com/flowgent-labs/flowgent/api/pkg/handler"
 	"github.com/flowgent-labs/flowgent/api/pkg/nodepayload"
 	tracequery "github.com/flowgent-labs/flowgent/api/pkg/trace"
+	"github.com/flowgent-labs/flowgent/common/pkg/transport"
 	"github.com/flowgent-labs/flowgent/common/pkg/utils"
 	"github.com/flowgent-labs/flowgent/config/pkg/config"
 	"github.com/flowgent-labs/flowgent/core/pkg/client"
@@ -302,7 +303,9 @@ func startRESTServer(state *allInOneState, agentGraphs []entities.AgentGraph,
 	}
 	go func() {
 		slog.Info("REST API server", "addr", restAddr)
-		_ = restSrv.ListenAndServe()
+		if err := transport.ListenAndServe(restSrv, state.cfg.Server.TLS.CertificateFile, state.cfg.Server.TLS.PrivateKeyFile); err != nil && err != http.ErrServerClosed {
+			slog.Error("REST server", "error", err)
+		}
 	}()
 	servers := &allInOneRESTServers{external: restSrv}
 	if state.cfg.Server.InternalPort > 0 {

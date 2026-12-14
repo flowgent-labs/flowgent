@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 from urllib.parse import quote
 
+import requests
+
 try:
     from playwright.sync_api import Page, expect, sync_playwright
 except ImportError:
@@ -38,7 +40,7 @@ class BrowserConsoleVerifier:
         explicit_origin = os.getenv("FLOWGENT_E2E_WEB_URL", "").rstrip("/")
         if explicit_origin:
             return explicit_origin
-        return f"http://localhost:{config.LOCAL_GATEWAY_PORT}"
+        return f"https://localhost:{config.LOCAL_GATEWAY_PORT}"
 
     @property
     def mock_github_host(self) -> str:
@@ -68,12 +70,18 @@ class BrowserConsoleVerifier:
                 "use-cases/security-autonomy-fixer/requirements.txt and run "
                 "'python3 -m playwright install chromium'."
             )
+        if self.context.deployer == "k8s" and not os.getenv("FLOWGENT_E2E_TLS_SPKI"):
+            from verifier.infra._certificates import CertificateRuntime
+
+            CertificateRuntime.pin_gateway(config.AUTHGUARD_NAMESPACE)
         with sync_playwright() as playwright:
             try:
                 browser = playwright.chromium.launch(
                     headless=True,
                     args=[
                         "--proxy-server=direct://",
+                        "--ignore-certificate-errors-spki-list="
+                        + os.environ["FLOWGENT_E2E_TLS_SPKI"],
                         "--proxy-bypass-list=*",
                         "--disable-features=AsyncDns,UseDnsHttpsSvcbAlpn",
                         "--host-resolver-rules="
@@ -87,12 +95,14 @@ class BrowserConsoleVerifier:
                 ) from error
             try:
                 context = browser.new_context(
-                    locale="en-US", viewport={"width": 1440, "height": 1100}
+                    locale="en-US",
+                    viewport={"width": 1440, "height": 1100},
                 )
                 self.page = context.new_page()
                 fixture_route = return_path is None
                 return_path = (
-                    return_path or f"/{self.web_namespace}/{self.fixture_agent_graph_id}"
+                    return_path
+                    or f"/{self.web_namespace}/{self.fixture_agent_graph_id}"
                 )
                 self.page.goto(
                     f"{self.origin}{return_path}",
@@ -180,7 +190,20 @@ class BrowserConsoleVerifier:
         # The login page may still finish its native OIDC navigation. Inspect
         # the same browser context's cookies through the Gateway without
         # evaluating JavaScript in a document that is being replaced.
-        session_after = page.request.get(f"{self.origin}/auth/session").status
+        from verifier.infra._certificates import CertificateRuntime
+
+        session_url = f"{self.origin}/auth/session"
+        cookies = {
+            cookie["name"]: cookie["value"]
+            for cookie in page.context.cookies(session_url)
+        }
+        session_after = requests.get(
+            session_url,
+            cookies=cookies,
+            verify=str(CertificateRuntime.CA_FILE),
+            allow_redirects=False,
+            timeout=10,
+        ).status_code
         if session_after != 401:
             raise RuntimeError(
                 f"AuthGuard retained the session after Flowgent sign-out: HTTP {session_after}"
@@ -218,14 +241,27 @@ class BrowserConsoleVerifier:
         if result.returncode != 0:
             raise RuntimeError("retained acceptance credential Secret is unavailable")
         encoded = json.loads(result.stdout).get("data", {})
-        username = base64.b64decode(encoded.get("username", "")).decode()
+        username = base64.b64decode(encoded.get("email", "")).decode()
         password = base64.b64decode(encoded.get("password", "")).decode()
         if not username or not password:
             raise RuntimeError("retained acceptance credentials are incomplete")
 
         page = self.browser_page
         expect(page.get_by_test_id("login-password-submit")).to_be_visible()
-        expect(page.get_by_test_id("login-totp")).to_have_count(0)
+        expect(page.get_by_test_id("login-totp")).to_be_visible()
+        from verifier.infra._account import next_totp
+        from verifier.infra._authguard import AuthGuardRuntime
+
+        factor = base64.b64decode(encoded.get("totp-secret", "")).decode()
+        counter, proof = next_totp(
+            factor, int(base64.b64decode(encoded.get("totp-counter", "MA==")).decode())
+        )
+        page.get_by_test_id("login-totp").fill(proof)
+        AuthGuardRuntime._apply_secret(
+            config.AUTHGUARD_NAMESPACE,
+            ACCEPTANCE_SECRET,
+            {"totp-counter": str(counter)},
+        )
         page.get_by_test_id("login-id").fill(username)
         page.get_by_test_id("login-password").fill(password)
         page.get_by_test_id("login-password-submit").click()
@@ -255,9 +291,9 @@ class BrowserConsoleVerifier:
                 f"session={session_status}, protected_graph={protected_status}, "
                 f"runtime_namespace={runtime_namespace}"
             )
-        self.screenshot("UI-48", "Standalone password acceptance login without TOTP")
+        self.screenshot("UI-48", "Standalone password acceptance login with TOTP")
         self.details.append(
-            "Hosted Login omitted TOTP, accepted the retained password account, established "
+            "Hosted Login required TOTP, accepted the retained password account, established "
             "a canonical cookie, loaded the authorized runtime namespace, and accessed the "
             "fixture through Envoy plus Flowgent AuthZ"
         )
