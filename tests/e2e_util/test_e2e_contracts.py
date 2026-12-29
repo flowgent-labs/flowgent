@@ -1592,7 +1592,7 @@ class DeploymentStandardTests(unittest.TestCase):
         for name, expected in {
             "flowgent": {29999, 29998, 19992}, "web": {21080},
             "postgres": {25432}, "emqx": {11883, 18084},
-            "jaeger": {16688}, "prometheus": {19092}, "envoy": {18089},
+            "jaeger": {16688}, "prometheus": {19092}, "envoy": {18088, 18089},
             "authguard-authn": {18082, 18083},
             "authguard-authz": {19090, 19091},
         }.items():
