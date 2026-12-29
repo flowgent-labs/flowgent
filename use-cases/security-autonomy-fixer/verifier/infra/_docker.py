@@ -29,6 +29,7 @@ COMPOSE_FILES = tuple(
 )
 PROJECT_NAME = "e2e-flowgent-docker"
 STATE_DIR = config.REPORTS_DIR / ".state" / "docker"
+NATIVE_ACCEPTANCE_FILE = STATE_DIR / "password-acceptance.json"
 DOCKER_EXTERNAL_API_PORT = 29998
 DOCKER_MOCK_GITHUB_PORT = config.LOCAL_MOCK_GITHUB_PORT
 DOCKER_WEB_PORT = 21080
@@ -119,11 +120,12 @@ class FlowgentDockerDeployment(BaseDeployer):
         self.environment["SONARQUBE_TOKEN"] = os.environ.get("SONARQUBE_TOKEN", "")
 
     def reset_database(self) -> None:
-        self.commands.append(
-            E2EDockerCleaner.clean(
-                COMPOSE_FILES, PROJECT_NAME, environment=self.environment
-            )
+        result = E2EDockerCleaner.clean(
+            COMPOSE_FILES, PROJECT_NAME, environment=self.environment
         )
+        self.commands.append(result)
+        if result.passed:
+            NATIVE_ACCEPTANCE_FILE.unlink(missing_ok=True)
 
     def build_images(self) -> None:
         build_environment = {
@@ -171,6 +173,7 @@ class FlowgentDockerDeployment(BaseDeployer):
         self._wait_http(config.LOCAL_AUTHN_MGMT_PORT, "/readyz", timeout_seconds=180)
         self._wait_http(config.LOCAL_AUTHZ_MGMT_PORT, "/readyz", timeout_seconds=180)
         self._probe_endpoints()
+        self.verify_authguard(resource_scope=False)
 
     def import_config(self) -> None:
         self._compose(
@@ -250,10 +253,27 @@ class FlowgentDockerDeployment(BaseDeployer):
                 config.LOCAL_AUTHN_PORT, credentials=(authguard.ROW_READER_USERNAME,
                                                      self.environment["AUTHGUARD_LDAP_BIND_PASSWORD"])
             )
+        account = json.loads(NATIVE_ACCEPTANCE_FILE.read_text()) if NATIVE_ACCEPTANCE_FILE.is_file() else {}
+        password_token, password_principal = authguard.AuthGuardRuntime.native_password_login(
+            config.LOCAL_AUTHN_PORT, config.LOCAL_AUTHZ_API_PORT, api_token,
+            account, self._persist_native_account,
+        )
         authguard.AuthGuardRuntime._install_policy(
-            config.LOCAL_AUTHZ_API_PORT, api_token, principal_id, row_reader_principal_id=row_reader
+            config.LOCAL_AUTHZ_API_PORT, api_token, principal_id,
+            row_reader_principal_id=row_reader, password_principal_id=password_principal,
         )
         self._verify_gateway(token, row_token=row_token)
+        status, _, _ = authguard.AuthGuardRuntime._api(
+            config.LOCAL_GATEWAY_PORT, f"/api/v1/{config.NAMESPACE_ID}/graphs",
+            password_token, headers={"Host": authguard.APPLICATION_HOST},
+        )
+        if status != 200:
+            raise RuntimeError(f"Docker password/TOTP session cannot access Flowgent: HTTP {status}")
+
+    @staticmethod
+    def _persist_native_account(account: dict) -> None:
+        NATIVE_ACCEPTANCE_FILE.write_text(json.dumps(account) + "\n")
+        NATIVE_ACCEPTANCE_FILE.chmod(0o600)
 
     def _verify_gateway(self, token: str, *, row_token: str) -> None:
         gateway = config.LOCAL_GATEWAY_PORT
@@ -280,6 +300,8 @@ class FlowgentDockerDeployment(BaseDeployer):
         if status != 200:
             raise RuntimeError(f"Docker gateway authorization failed: HTTP {status}")
         if row_token:
+            authguard.AuthGuardRuntime._verify_https_listener(gateway)
+            authguard.AuthGuardRuntime._verify_https_redirect(config.LOCAL_GATEWAY_HTTP_PORT)
             status, _, graphs = authguard.AuthGuardRuntime._api(
                 gateway, f"/api/v1/{config.NAMESPACE_ID}/graphs", row_token,
                 headers={"Host": authguard.APPLICATION_HOST},
@@ -343,7 +365,10 @@ class FlowgentDockerDeployment(BaseDeployer):
             (config.CONFIG_DIR / "envoy/envoy.yaml").read_text()
         )
         resources = envoy_document["static_resources"]
-        chain = resources["listeners"][0]["filter_chains"][0]
+        edge, redirect_listener = resources["listeners"]
+        redirect_manager = redirect_listener["filter_chains"][0]["filters"][0]["typed_config"]
+        redirect_manager["route_config"]["virtual_hosts"][0]["routes"][0]["redirect"]["port_redirect"] = config.LOCAL_GATEWAY_PORT
+        chain = edge["filter_chains"][0]
         chain["transport_socket"] = {
             "name": "envoy.transport_sockets.tls",
             "typed_config": {
@@ -412,6 +437,7 @@ class FlowgentDockerDeployment(BaseDeployer):
             "authn": {
                 "AG_AUTHN_CANONICAL_TOKEN_PRIVATE_KEY_BASE64": encoded(canonical_key),
                 "AG_AUTHN_OAUTH2_GITHUB_SECRET": authguard.GITHUB_CLIENT_SECRET,
+                authguard.TOTP_KEY_ENV: self.environment[authguard.TOTP_KEY_ENV],
                 "AG_AUTHN_OAUTH2_GITHUB_TLS_CA": encoded(ca_path.read_text()),
                 "AG_AUTHN_LDAP_BIND_PASSWORD": self.environment[
                     "AUTHGUARD_LDAP_BIND_PASSWORD"
@@ -593,6 +619,9 @@ class FlowgentDockerDeployment(BaseDeployer):
                     "AUTHGUARD_RESIGN_PRIVATE_KEY"
                 ] = authguard.AuthGuardRuntime._session_key_and_jwks()[0]
                 changed = True
+            if authguard.TOTP_KEY_ENV not in persisted:
+                persisted[authguard.TOTP_KEY_ENV] = base64.b64encode(secrets.token_bytes(32)).decode()
+                changed = True
             if changed:
                 secret_file.write_text(
                     json.dumps(persisted, indent=2) + "\n", encoding="utf-8"
@@ -606,6 +635,7 @@ class FlowgentDockerDeployment(BaseDeployer):
             "AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY": secrets.token_urlsafe(48),
             "AUTHGUARD_API_TOKEN": secrets.token_urlsafe(48),
             "AUTHGUARD_SESSION_PRIVATE_KEY": private_key,
+            authguard.TOTP_KEY_ENV: base64.b64encode(secrets.token_bytes(32)).decode(),
             "AUTHGUARD_RESIGN_PRIVATE_KEY": authguard.AuthGuardRuntime._session_key_and_jwks()[
                 0
             ],

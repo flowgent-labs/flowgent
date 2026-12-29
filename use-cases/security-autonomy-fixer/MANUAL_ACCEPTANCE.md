@@ -93,43 +93,48 @@ AuthGuard SecurityPolicy must be accepted with resolved references.
 ## 3. Public and diagnostic security boundaries
 
 ```bash
-curl -sS -o /dev/null -w 'public dashboard: %{http_code}\n' \
+k get secret authguard-gateway-tls -n e2e-flowgent-authguard-system \
+  -o jsonpath='{.data.ca\.crt}' | openssl base64 -d -A > gateway-ca.pem
+k get secret flowgent-web-tls -n e2e-flowgent-system \
+  -o jsonpath='{.data.ca\.crt}' | openssl base64 -d -A > web-ca.pem
+
+curl --cacert gateway-ca.pem -sS -o /dev/null -w 'public dashboard: %{http_code}\n' \
   https://flowgent.wl4g.com/dashboard
-curl -sS -o /dev/null -w 'public anonymous API: %{http_code}\n' \
-  https://flowgent.wl4g.com/api/v1/security-fixer/agent-graphs
+curl --cacert gateway-ca.pem -sS -o /dev/null -w 'public anonymous API: %{http_code}\n' \
+  https://flowgent.wl4g.com/api/v1/security-fixer/graphs
 
 NODE_IP=$(k get node -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
-curl -sS -o /dev/null -w 'NodePort dashboard: %{http_code}\n' \
-  "http://${NODE_IP}:31080/dashboard"
-curl -sS -o /dev/null -w 'NodePort anonymous API: %{http_code}\n' \
-  "http://${NODE_IP}:31080/api/v1/security-fixer/agent-graphs"
+WEB_HOST=flowgent-web.e2e-flowgent-system.svc
+curl --cacert web-ca.pem --resolve "${WEB_HOST}:31080:${NODE_IP}" -sS \
+  -o /dev/null -w 'NodePort dashboard: %{http_code}\n' "https://${WEB_HOST}:31080/dashboard"
+curl --cacert web-ca.pem --resolve "${WEB_HOST}:31080:${NODE_IP}" -sS \
+  -o /dev/null -w 'NodePort anonymous API: %{http_code}\n' "https://${WEB_HOST}:31080/api/v1/security-fixer/graphs"
 
-curl -sS https://flowgent.wl4g.com/.well-known/authn.json |
-  jq '{application, standalone}'
+curl --cacert gateway-ca.pem -sS https://flowgent.wl4g.com/.well-known/authn.json |
+  jq '{bizApp, standalone}'
 ```
 
 Expected results:
 
 - Both dashboard requests return the SPA shell with HTTP `200`.
-- Both anonymous API requests return `401`; NodePort must not bypass AuthGuard.
-- AuthN metadata reports password login enabled and TOTP disabled.
+- Both anonymous API requests return `401`.
+- AuthN metadata reports password and TOTP enabled, with public registration disabled.
 - A fresh browser visiting the public dashboard is redirected to Hosted Login
-  before any protected business data is rendered.
+  before protected business data is rendered.
 
 ## 4. Acceptance credentials
 
-The retained password is generated for each clean deployment and is stored only
-in the E2E Secret:
+The runner activates the test account using an administrator invitation. Its
+email, password, and enrolled TOTP factor are stored in the isolated E2E Secret:
 
 ```bash
-k get secret acceptance-credentials \
+k get secret password-acceptance-credentials \
   -n e2e-flowgent-authguard-system \
-  -o go-template='username={{index .data "username" | base64decode}}{{"\n"}}password={{index .data "password" | base64decode}}{{"\n"}}'
+  -o go-template='email={{index .data "email" | base64decode}}{{"\n"}}password={{index .data "password" | base64decode}}{{"\n"}}totp-secret={{index .data "totp-secret" | base64decode}}{{"\n"}}'
 ```
 
-Open <https://flowgent.wl4g.com/dashboard>, sign in with those credentials, and
-leave the TOTP field empty—the retained acceptance profile intentionally has
-TOTP disabled.
+Open <https://flowgent.wl4g.com/dashboard>, select password login, and enter
+those credentials with a current RFC 6238 code from the enrolled factor.
 
 ## 5. UI acceptance
 

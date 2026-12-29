@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/tls"
 	"fmt"
 	"net/http"
 
@@ -16,6 +17,9 @@ func ListenAndServeREST(server *http.Server, cfg config.ServerConfig) error {
 	}
 	if cfg.TLSCertFile == "" || cfg.TLSKeyFile == "" {
 		return fmt.Errorf("server.tls_cert_file and server.tls_key_file must be configured together")
+	}
+	if server.TLSConfig == nil {
+		server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 	return server.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
 }

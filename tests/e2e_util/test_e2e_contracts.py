@@ -711,6 +711,42 @@ class ComponentRenderingTests(unittest.TestCase):
                 ).is_file()
             )
 
+    def test_e2e_password_acceptance_requires_invitation_and_totp(self):
+        import yaml
+
+        from verifier.infra._account import totp
+        from verifier.infra._authguard import AuthGuardRuntime, TOTP_KEY_ENV
+
+        runtime = yaml.safe_load(
+            AuthGuardRuntime.runtime_config(
+                "fixture-iam", "postgres.fixture-storage.svc", "5432", "fixture"
+            )
+        )
+        password = runtime["authn"]["standalone"]["password"]
+        self.assertTrue(password["enabled"])
+        self.assertTrue(password["totp"]["enabled"])
+        self.assertFalse(password["registration"]["public"]["enabled"])
+        self.assertTrue(password["registration"]["invitation"]["enabled"])
+        self.assertEqual(
+            password["totp"]["credential_encryption_key_base64"], f"${{{TOTP_KEY_ENV}}}"
+        )
+        self.assertEqual(totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 1), "287082")
+
+    def test_compose_reuses_live_tls_identities(self):
+        from verifier.infra._fixture_tls import create_tls_directory
+
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            ca = create_tls_directory(directory, "localhost").read_bytes()
+            leaf = (directory / "envoy" / "tls.crt").read_bytes()
+            self.assertEqual(
+                create_tls_directory(directory, "localhost").read_bytes(), ca
+            )
+            self.assertEqual((directory / "envoy" / "tls.crt").read_bytes(), leaf)
+            self.assertNotEqual(
+                create_tls_directory(directory, "another.localhost").read_bytes(), ca
+            )
+
     def test_component_manifests_preserve_runtime_contracts(self):
         pg = importlib.import_module("verifier.infra._postgres")
         llm = importlib.import_module("verifier.infra._mock_llm")

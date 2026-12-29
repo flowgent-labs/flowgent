@@ -386,6 +386,10 @@ class E2ES11InfrastructureVerifier(BaseVerifier):
                     and "AgentGraphHandler.GetSpec failed id=test-graph-" in line
                     and 'error="not found"' in line
                 ) or (
+                    component == "apiserver"
+                    and "tls handshake error" in line.lower()
+                    and line.rstrip().endswith(": EOF")
+                ) or (
                     component == "notifier"
                     and "send notification" in line
                     and "channel=test-channel-" in line

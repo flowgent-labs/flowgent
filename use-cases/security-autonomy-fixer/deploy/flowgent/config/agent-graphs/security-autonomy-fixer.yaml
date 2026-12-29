@@ -568,7 +568,7 @@ data:
   - id: wait-rescan
     kind: tool
     tool: sonar-scanner
-    timeout: 1200s
+    timeout: 2400s
     args:
       action: WaitAnalysis
       scan: ${trigger-rescan}

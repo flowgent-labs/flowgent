@@ -52,11 +52,10 @@ The retained human-acceptance origin is `https://flowgent.wl4g.com`. The E2E
 Gateway and AuthGuard Application use that real host by default; override it
 only with `FLOWGENT_E2E_APPLICATION_HOST`. Run the runner without
 `--clean-after-run` to preserve the imported fixtures and execution evidence.
-The Web remains available on diagnostic NodePort `31080`, but its API proxy uses
-the protected Flowgent listener and anonymous requests fail closed. The retained
-standalone acceptance login is stored (not printed) in the Kubernetes Secret
-`acceptance-credentials` in `e2e-flowgent-authguard-system`; TOTP is deliberately disabled for this
-password-only acceptance account.
+The Web remains available on diagnostic NodePort `31080`, and its API proxy uses
+the protected Flowgent listener. The invitation-activated acceptance account is
+stored in the Kubernetes Secret `password-acceptance-credentials` in the AuthGuard
+namespace. The E2E requires a password and an enrolled TOTP factor for this account.
 
 The copy/paste-ready human review procedure is in
 [`MANUAL_ACCEPTANCE.md`](MANUAL_ACCEPTANCE.md). After acceptance,
@@ -65,12 +64,9 @@ namespace deletion, then applies bounded finalizer recovery only to owned E2E
 objects and verifies that no release, namespace, Pod, PV, or cluster-scoped
 E2E object remains.
 
-AuthGuard's `authn.totp.enabled` flag enables the TOTP enrollment/verifier
-capability and publishes `standalone.password.totp.enabled=true` in application metadata, which
-makes Hosted Login render the code input. It does not by itself require TOTP for
-every password identity: server-side verification is required only after that
-identity has a non-revoked enrolled TOTP credential. This acceptance profile
-sets the flag to `false`, so the retained account is intentionally password-only.
+Public registration stays disabled in the E2E profile. Browser checks verify
+the isolated Gateway and mock GitHub certificates against their CAs before
+pinning the two leaf public keys for the browser session.
 
 The same runner also provides a functionally equivalent Docker Compose backend:
 

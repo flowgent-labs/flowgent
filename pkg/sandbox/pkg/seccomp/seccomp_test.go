@@ -47,6 +47,23 @@ func TestSplitPolicyEntryAcceptsHostAndURL(t *testing.T) {
 	}
 }
 
+func TestUnresolvableHostUsesPolicyMode(t *testing.T) {
+	const unresolvable = "unresolvable.invalid.:443"
+	filter, err := BuildFilter(&model.NetworkPolicy{
+		Mode:    "allowlist",
+		Allowed: []string{unresolvable, "127.0.0.1:443"},
+	})
+	if err != nil || len(filter.allowlist) != 1 || !filter.NeedsNotifier() {
+		t.Fatalf("allowlist must retain only resolved entries: filter=%v err=%v", filter, err)
+	}
+	if _, err := BuildFilter(&model.NetworkPolicy{
+		Mode:   "denylist",
+		Denied: []string{unresolvable},
+	}); err == nil {
+		t.Fatal("denylist must fail when an entry cannot be resolved")
+	}
+}
+
 func TestScriptCmdRunsFromScriptPath(t *testing.T) {
 	scriptPath := t.TempDir()
 	workspace := t.TempDir()

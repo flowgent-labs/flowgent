@@ -40,11 +40,9 @@ Flowgent/AuthGuard 数据分别使用 `e2e_flowgent` 与
 保留给人工验收的正式同源入口为 `https://flowgent.wl4g.com`。E2E Gateway 与
 AuthGuard Application 默认直接使用该真实域名；仅在其他指定环境中才通过
 `FLOWGENT_E2E_APPLICATION_HOST` 覆盖。运行时不要传 `--clean-after-run`，即可保留
-导入的资源、运行记录和验证证据。Web 仍保留诊断用 NodePort `31080`，但其 API
-反代只能进入受保护的 Flowgent listener，匿名请求会 fail-closed。保留的独立验收
-账号保存在 `e2e-flowgent-authguard-system` 的 Kubernetes Secret
-`acceptance-credentials` 中（运行日志不会
-打印密码）；该密码验收账号特意关闭 TOTP。
+导入的资源、运行记录和验证证据。Web 仍保留诊断用 NodePort `31080`，API
+反代使用受保护的 Flowgent 监听器。邀请激活的验收账号保存在 AuthGuard 命名空间的
+`password-acceptance-credentials` Secret 中，登录需要密码和已绑定的 TOTP 验证码。
 
 可复制执行的人工验收步骤见
 [`MANUAL_ACCEPTANCE.md`](MANUAL_ACCEPTANCE.md)。验收完成后执行
@@ -52,11 +50,8 @@ AuthGuard Application 默认直接使用该真实域名；仅在其他指定环�
 删除，仅在有界超时后对本 E2E 拥有的对象移除 finalizer，并最终确认 release、
 namespace、Pod、PV 和集群级 E2E 资源均已消失。
 
-AuthGuard 的 `authn.totp.enabled` 会启用 TOTP 注册/校验能力，并在 Application
-metadata 中发布 `standalone.password.totp.enabled=true`，Hosted Login 据此显示验证码输入框；但该开关
-本身不会强制每个密码身份都输入 TOTP。只有某个身份已经注册且存在未撤销的 TOTP
-credential 时，服务端才会要求并校验验证码。本验收环境将其设为 `false`，因此保留账号
-明确采用纯密码登录。
+E2E 保持公共注册关闭。浏览器验收先用对应的 CA 验证网关和模拟 GitHub 的叶证书，
+再为本次浏览器会话固定这两个公钥。
 
 同一个入口还提供功能等价的 Docker Compose 部署模式：
 

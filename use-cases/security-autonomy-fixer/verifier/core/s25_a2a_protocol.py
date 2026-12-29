@@ -206,6 +206,24 @@ class E2ES25A2AProtocolVerifier(BaseVerifier):
     def _verify_scenario():
         print("  Scenario 25: standard A2A JSON-RPC + real GraphRun")
 
+        rejected = SESSION.post(
+            f"{A2A}/api/v1/{NAMESPACE}/a2a",
+            headers={
+                "x-authguard-context": E2ES25A2AProtocolVerifier._authguard_context(),
+                "Authorization": None,
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": "missing-gateway-token",
+                "method": "tasks/get",
+                "params": {"id": "fixture"},
+            },
+            timeout=10,
+        )
+        assert rejected.status_code == 401, (
+            f"A2A accepted a context without a gateway token: HTTP {rejected.status_code}"
+        )
+
         health = SESSION.get(f"{A2A}/_/healthz", timeout=5)
         assert health.status_code == 200, f"A2A health failed: {health.status_code}"
         card_response = SESSION.get(f"{A2A}/.well-known/agent.json", timeout=5)

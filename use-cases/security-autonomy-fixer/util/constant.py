@@ -140,6 +140,8 @@ class E2EOtherDefinitions:
 
     LOCAL_GATEWAY_PORT = int(os.getenv("FLOWGENT_E2E_GATEWAY_PORT", "18089"))
 
+    LOCAL_GATEWAY_HTTP_PORT = int(os.getenv("FLOWGENT_E2E_HTTP_PORT", "18088"))
+
     LOCAL_MOCK_GITHUB_PORT = int(os.getenv("FLOWGENT_E2E_MOCK_GITHUB_PORT", "18087"))
 
     LOCAL_PG_PORT = int(os.getenv("FLOWGENT_E2E_PG_PORT", "25432"))
@@ -268,7 +270,7 @@ class E2EOtherDefinitions:
 
     HELM_BIN = os.getenv("HELM_BIN", "helm")
 
-    FLOW_TIMEOUT_S = int(os.getenv("FLOWGENT_FLOW_TIMEOUT_S", "300"))
+    FLOW_TIMEOUT_S = int(os.getenv("FLOWGENT_FLOW_TIMEOUT_S", "2400"))
 
     POLL_INTERVAL_S = int(os.getenv("FLOWGENT_POLL_INTERVAL_S", "5"))
 

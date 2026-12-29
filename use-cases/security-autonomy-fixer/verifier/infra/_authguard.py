@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import secrets
+import socket
 import ssl
 import subprocess
 import time
@@ -23,6 +25,7 @@ from util.images import E2EImagesDefinitions
 from util.kubernetes import E2EKubernetesDeployer
 from util.process import E2EProcessHelper
 from verifier.context import BaseDeployer, VerificationContext
+from verifier.infra._account import next_totp, totp
 from verifier.infra._kubernetes import (
     AUTHGUARD_IMAGE,
     AUTHGUARD_WEB_IMAGE,
@@ -39,6 +42,8 @@ SCOPE_HMAC_KEY = "AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY"
 TLS_TUNNELS: dict[int, ssl.SSLContext] = {}
 ADAPTER_SECRET = "authguard-adapter"
 ACCEPTANCE_SECRET = "acceptance-credentials"
+NATIVE_ACCEPTANCE_SECRET = "password-acceptance-credentials"
+TOTP_KEY_ENV = "AG_AUTHN_PASSWORD_TOTP_KEY_BASE64"
 AUTHGUARD_NAME = "authguard"
 ACCEPTANCE_USERNAME = "flowgent-admin"
 ACCEPTANCE_DISPLAY_NAME = "Flowgent Acceptance Administrator"
@@ -355,6 +360,8 @@ class AuthGuardRuntime:
                             github_ca.encode()
                         ).decode(),
                         "AG_AUTHN_LDAP_BIND_PASSWORD": bind_password,
+                        TOTP_KEY_ENV: current(authn, TOTP_KEY_ENV)
+                        or base64.b64encode(secrets.token_bytes(32)).decode(),
                     }
                 )
             },
@@ -493,6 +500,17 @@ class AuthGuardRuntime:
                     "private_key_base64": "${AG_AUTHN_RESIGN_PRIVATE_KEY_BASE64}",
                 },
                 "standalone": {
+                    "password": {
+                        "enabled": True,
+                        "registration": {
+                            "public": {"enabled": False},
+                            "invitation": {"enabled": True},
+                        },
+                        "totp": {
+                            "enabled": True,
+                            "credential_encryption_key_base64": "${" + TOTP_KEY_ENV + "}",
+                        },
+                    },
                     "oidc_server": {
                         "enabled": True,
                         "clients": {
@@ -650,6 +668,10 @@ class AuthGuardRuntime:
         )
         AuthGuardRuntime._ensure_acceptance_credentials(namespace)
         AuthGuardRuntime._reset_authguard_schema()
+        AuthGuardRuntime._persist_secret(
+            namespace, NATIVE_ACCEPTANCE_SECRET,
+            {"email": "", "password": "", "totp-secret": "", "totp-counter": "0"},
+        )
         AuthGuardRuntime._ensure_support(namespace, bind_password)
         jwks = AuthGuardRuntime._secret_value(namespace, "canonical-jwks")
         return {
@@ -1066,6 +1088,7 @@ class AuthGuardRuntime:
         *,
         mock_port: int | None = None,
         credentials: tuple[str, str] | None = None,
+        password_credentials: tuple[str, str, str] | None = None,
     ) -> tuple[str, str]:
         """Complete the real AS ceremony and S256 code exchange over a private tunnel."""
 
@@ -1114,7 +1137,18 @@ class AuthGuardRuntime:
                 )
                 return response.status, response.headers, document
 
-        if credentials is not None:
+        if password_credentials is not None:
+            login, password, proof = password_credentials
+            status, _, ceremony = send(
+                "/auth/password/verify",
+                payload={"login": login, "password": password, "totp": proof},
+            )
+            if status != 200 or ceremony.get("principal", {}).get("amr") != [
+                "pwd",
+                "otp",
+            ]:
+                raise RuntimeError(f"Password and TOTP login failed: HTTP {status}")
+        elif credentials is not None:
             username, password = credentials
             status, _, ceremony = send(
                 "/auth/federation/ldap/verify",
@@ -1207,7 +1241,7 @@ class AuthGuardRuntime:
             return AuthGuardRuntime._browser_login(authn_port, mock_port=mock_port)
 
     @staticmethod
-    def _standalone_login(namespace: str) -> tuple[str, str]:
+    def _ldap_login(namespace: str) -> tuple[str, str]:
         credentials = AuthGuardRuntime._ensure_acceptance_credentials(namespace)
         with AuthGuardRuntime._forward(
             namespace,
@@ -1218,12 +1252,67 @@ class AuthGuardRuntime:
             return AuthGuardRuntime._browser_login(port, credentials=credentials)
 
     @staticmethod
+    def _enroll_native_account(authn_port: int, authz_port: int, api_token: str) -> dict:
+        display_name = "Flowgent Password Acceptance"
+        email = f"flowgent-{uuid.uuid4().hex[:12]}@example-corp.example"
+        password = secrets.token_urlsafe(24)
+        status, _, invitation = AuthGuardRuntime._api(
+            authz_port, "/api/v1/principal-invitations", api_token, "POST",
+            {"email": email, "display_name": display_name},
+        )
+        if status != 201:
+            raise RuntimeError(f"Acceptance invitation failed: HTTP {status}")
+        code = parse.parse_qs(parse.urlsplit(invitation["invitation_url"]).fragment)["code"][0]
+        headers = {"Host": parse.urlsplit(AUTHN_ISSUER).netloc}
+        status, _, challenge = AuthGuardRuntime._api(
+            authn_port, "/auth/password/activation/challenge", "", "POST",
+            {"code": code, "password": password, "displayName": display_name}, headers,
+        )
+        if status != 200 or challenge.get("existingTotp") or not challenge.get("secret"):
+            raise RuntimeError(f"Acceptance activation challenge failed: HTTP {status}")
+        factor = challenge["secret"]
+        counter = int(time.time()) // 30 - 1
+        status, response_headers, activated = AuthGuardRuntime._api(
+            authn_port, "/auth/password/activation/verify", "", "POST",
+            {"challengeId": challenge["challengeId"], "totp": totp(factor, counter)},
+            headers,
+        )
+        principal = activated.get("principal", {})
+        if (
+            status != 200
+            or principal.get("principalId") != invitation["principal"]["id"]
+            or principal.get("amr") != ["pwd", "otp"]
+            or "accessToken" in activated
+            or "access_token" in activated
+            or "authguard_sso=" not in response_headers.get("Set-Cookie", "")
+        ):
+            raise RuntimeError(f"Acceptance activation failed: HTTP {status}")
+        return {"email": email, "password": password, "totp-secret": factor,
+                "totp-counter": str(counter)}
+
+    @staticmethod
+    def native_password_login(
+        authn_port: int, authz_port: int, api_token: str, account: dict, persist
+    ) -> tuple[str, str]:
+        if not account.get("totp-secret"):
+            account = AuthGuardRuntime._enroll_native_account(authn_port, authz_port, api_token)
+            persist(account)
+        counter, proof = next_totp(account["totp-secret"], int(account["totp-counter"]))
+        result = AuthGuardRuntime._browser_login(
+            authn_port, password_credentials=(account["email"], account["password"], proof)
+        )
+        persist(account | {"totp-counter": str(counter)})
+        return result
+
+    @staticmethod
     def _install_policy(
         port: int,
         api_token: str,
         principal_id: str,
         acceptance_principal_id: str | None = None,
         row_reader_principal_id: str | None = None,
+        *,
+        password_principal_id: str | None = None,
     ) -> None:
         groups = {}
         for name in (
@@ -1410,7 +1499,9 @@ class AuthGuardRuntime:
             denied_row = role("Flowgent Restricted Graph Row", [graph_list], 2)
             bind(row_reader_principal_id, general_reader, f"{namespace_rows}/**")
             bind(
-                row_reader_principal_id, list_reader, f"{namespace_rows}/graphs/{ROW_SCOPE_GRAPH}"
+                row_reader_principal_id,
+                list_reader,
+                f"{namespace_rows}/graphs/{ROW_SCOPE_GRAPH}",
             )
             bind(
                 row_reader_principal_id,
@@ -1422,13 +1513,10 @@ class AuthGuardRuntime:
                 denied_row,
                 f"{namespace_rows}/graphs/security-autonomy-fixer",
             )
-        if acceptance_principal_id:
-            admin = names["global-platform-security"]
-            bind(
-                acceptance_principal_id,
-                role(admin[0], admin[1]),
-                f"{namespace_rows}/**",
-            )
+        for acceptance in (acceptance_principal_id, password_principal_id):
+            if acceptance:
+                admin = names["global-platform-security"]
+                bind(acceptance, role(admin[0], admin[1]), f"{namespace_rows}/**")
 
     @staticmethod
     def _wait_authguard_ready(namespace: str) -> None:
@@ -1500,16 +1588,67 @@ class AuthGuardRuntime:
             return
         if status != 404:
             raise RuntimeError(f"Read row-scope graph fixture failed: HTTP {status}")
-        status, _, _ = AuthGuardRuntime._api(port, base, "", "POST", {
-            "name": ROW_SCOPE_GRAPH,
-            "kind": "graph",
-            "description": "AuthGuard row-scope proof",
-            "nodes": [{"id": "noop", "kind": "noop"}],
-            "edges": [],
-            "runtime_mode": "session",
-        })
+        status, _, _ = AuthGuardRuntime._api(
+            port,
+            base,
+            "",
+            "POST",
+            {
+                "name": ROW_SCOPE_GRAPH,
+                "kind": "graph",
+                "description": "AuthGuard row-scope proof",
+                "nodes": [{"id": "noop", "kind": "noop"}],
+                "edges": [],
+                "runtime_mode": "session",
+            },
+        )
         if status != 201:
             raise RuntimeError(f"Create row-scope graph fixture failed: HTTP {status}")
+
+    @staticmethod
+    def _verify_https_listener(tls_port: int) -> None:
+        for context, hostname in (
+            (ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), BROWSER_HOST),
+            (TLS_TUNNELS[tls_port], "unregistered.invalid"),
+        ):
+            try:
+                with socket.create_connection(
+                    ("127.0.0.1", tls_port), timeout=5
+                ) as connection:
+                    with context.wrap_socket(connection, server_hostname=hostname):
+                        raise AssertionError(
+                            "Gateway accepted invalid certificate trust or hostname"
+                        )
+            except ssl.SSLCertVerificationError:
+                pass
+
+        connection = http.client.HTTPConnection("127.0.0.1", tls_port, timeout=5)
+        try:
+            connection.request("GET", "/.well-known/authn.json")
+            if connection.getresponse().status != 400:
+                raise AssertionError(
+                    "Plaintext request reached the HTTPS Gateway listener"
+                )
+        except (ConnectionError, http.client.RemoteDisconnected):
+            pass
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _verify_https_redirect(port: int) -> None:
+        path = "/auth/password/verify"
+        query = "transport=redirect"
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request("POST", f"{path}?{query}", headers={"Host": BROWSER_HOST})
+            response = connection.getresponse()
+            location = parse.urlsplit(response.getheader("Location", ""))
+            if response.status != 308 or (
+                location.scheme, location.hostname, location.path, location.query
+            ) != ("https", BROWSER_HOST, path, query):
+                raise AssertionError("HTTP Gateway did not preserve the request in its HTTPS redirect")
+        finally:
+            connection.close()
 
     @staticmethod
     def bootstrap_and_verify(
@@ -1526,7 +1665,7 @@ class AuthGuardRuntime:
         token, github_principal_id = AuthGuardRuntime._social_login(
             namespace, mock_github_namespace
         )
-        acceptance_token, acceptance_principal_id = AuthGuardRuntime._standalone_login(
+        acceptance_token, acceptance_principal_id = AuthGuardRuntime._ldap_login(
             namespace
         )
         row_token = ""
@@ -1546,15 +1685,38 @@ class AuthGuardRuntime:
                 )
         api_token = AuthGuardRuntime._secret_value(namespace, POLICY_API_KEY)
         authz_service = AUTHGUARD_NAME
-        with AuthGuardRuntime._forward(
-            namespace, authz_service, 9090, tls_secret=f"{AUTHGUARD_NAME}-authz-tls"
-        ) as port:
+        with (
+            AuthGuardRuntime._forward(
+                namespace, authz_service, 9090, tls_secret=f"{AUTHGUARD_NAME}-authz-tls"
+            ) as authz_port,
+            AuthGuardRuntime._forward(
+                namespace,
+                f"{AUTHGUARD_NAME}-authn",
+                8082,
+                tls_secret=f"{AUTHGUARD_NAME}-authn-tls",
+            ) as authn_port,
+        ):
+            (
+                password_token,
+                password_principal_id,
+            ) = AuthGuardRuntime.native_password_login(
+                authn_port,
+                authz_port,
+                api_token,
+                AuthGuardRuntime._existing_secret_data(
+                    namespace, NATIVE_ACCEPTANCE_SECRET
+                ),
+                lambda account: AuthGuardRuntime._persist_secret(
+                    namespace, NATIVE_ACCEPTANCE_SECRET, account
+                ),
+            )
             AuthGuardRuntime._install_policy(
-                port,
+                authz_port,
                 api_token,
                 github_principal_id,
                 acceptance_principal_id,
                 row_principal_id,
+                password_principal_id=password_principal_id,
             )
 
         if verify_resource_scope:
@@ -1600,6 +1762,10 @@ class AuthGuardRuntime:
             GATEWAY_LISTENER_PORT,
             tls_secret=f"{AUTHGUARD_NAME}-gateway-tls",
         ) as gateway_port:
+            if verify_resource_scope:
+                AuthGuardRuntime._verify_https_listener(gateway_port)
+                with AuthGuardRuntime._forward(namespace, service.strip(), GATEWAY_LISTENER_PORT + 1) as http_port:
+                    AuthGuardRuntime._verify_https_redirect(http_port)
             status, _, metadata = AuthGuardRuntime._api(
                 gateway_port,
                 "/.well-known/authn.json",
@@ -1625,10 +1791,25 @@ class AuthGuardRuntime:
                 raise RuntimeError(
                     f"AuthN Application metadata failed: HTTP {status} application={application}"
                 )
-            providers = metadata.get("federation", {}).get("ldap", [])
-            if not providers or providers[0].get("totp", {}).get("enabled"):
+            password = metadata.get("standalone", {}).get("password", {})
+            if (
+                not metadata.get("federation", {}).get("ldap")
+                or not password.get("enabled")
+                or not password.get("totp", {}).get("enabled")
+                or password.get("registration", {}).get("public", {}).get("enabled")
+            ):
                 raise RuntimeError(
-                    "Acceptance LDAP login requires an enabled password form without TOTP"
+                    "LDAP and invitation-only password/TOTP must be available"
+                )
+            status, _, _ = AuthGuardRuntime._api(
+                gateway_port,
+                f"/api/v1/{config.NAMESPACE_ID}/graphs",
+                password_token,
+                headers={"Host": APPLICATION_HOST},
+            )
+            if status != 200:
+                raise RuntimeError(
+                    f"Password/TOTP session cannot access Flowgent: HTTP {status}"
                 )
             status, _, _ = AuthGuardRuntime._api(
                 gateway_port,
@@ -1660,11 +1841,15 @@ class AuthGuardRuntime:
                 )
             if verify_resource_scope:
                 status, _, graph_page = AuthGuardRuntime._api(
-                    gateway_port, f"/api/v1/{config.NAMESPACE_ID}/graphs", row_token,
+                    gateway_port,
+                    f"/api/v1/{config.NAMESPACE_ID}/graphs",
+                    row_token,
                     headers={"Host": APPLICATION_HOST},
                 )
                 if status != 200:
-                    raise RuntimeError(f"Scoped graph collection returned HTTP {status}")
+                    raise RuntimeError(
+                        f"Scoped graph collection returned HTTP {status}"
+                    )
                 graph_items = (
                     graph_page
                     if isinstance(graph_page, list)

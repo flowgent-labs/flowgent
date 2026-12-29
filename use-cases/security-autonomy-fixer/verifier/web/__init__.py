@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import http.client
 import json
 import os
 import re
-import subprocess
+import socket
+import ssl
 from contextlib import contextmanager
 from typing import Any, Iterator
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
+
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 
 try:
     from playwright.sync_api import Page, expect, sync_playwright
@@ -62,6 +68,37 @@ class BrowserConsoleVerifier:
             raise RuntimeError("Chromium page was not initialized")
         return self.page
 
+    def _certificate_authorities(self) -> tuple[str | None, str]:
+        from verifier.infra._authguard import AuthGuardRuntime
+
+        if self.context.deployer == "docker":
+            from verifier.infra._docker import STATE_DIR
+
+            ca = (STATE_DIR / "tls" / "ca.crt").read_text()
+            return None if os.getenv("FLOWGENT_E2E_WEB_URL") else ca, ca
+        gateway_ca = None
+        if not os.getenv("FLOWGENT_E2E_WEB_URL"):
+            gateway_ca = AuthGuardRuntime._tls_ca(
+                config.AUTHGUARD_NAMESPACE, "authguard-gateway-tls"
+            )
+        github_ca = AuthGuardRuntime._tls_ca(
+            config.MOCK_GITHUB_NAMESPACE, "mock-github-tls"
+        )
+        return gateway_ca, github_ca
+
+    @staticmethod
+    def _verified_leaf_pin(port: int, hostname: str, ca: str) -> str:
+        trust = ssl.create_default_context(cadata=ca)
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as connection:
+            with trust.wrap_socket(connection, server_hostname=hostname) as peer:
+                certificate = x509.load_der_x509_certificate(
+                    peer.getpeercert(binary_form=True)
+                )
+        spki = certificate.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        return base64.b64encode(hashlib.sha256(spki).digest()).decode()
+
     @contextmanager
     def browser_session(self, return_path: str | None = None) -> Iterator[Page]:
         if sync_playwright is None or expect is None:
@@ -70,12 +107,26 @@ class BrowserConsoleVerifier:
                 "use-cases/security-autonomy-fixer/requirements.txt and run "
                 "'python3 -m playwright install chromium'."
             )
+        self.gateway_ca, github_ca = self._certificate_authorities()
+        pins = [
+            self._verified_leaf_pin(
+                config.LOCAL_MOCK_GITHUB_PORT, self.mock_github_host, github_ca
+            )
+        ]
+        if self.gateway_ca:
+            origin = urlsplit(self.origin)
+            pins.append(
+                self._verified_leaf_pin(
+                    origin.port or 443, origin.hostname, self.gateway_ca
+                )
+            )
         with sync_playwright() as playwright:
             try:
                 browser = playwright.chromium.launch(
                     headless=True,
                     args=[
                         "--proxy-server=direct://",
+                        "--ignore-certificate-errors-spki-list=" + ",".join(pins),
                         "--proxy-bypass-list=*",
                         "--disable-features=AsyncDns,UseDnsHttpsSvcbAlpn",
                         "--host-resolver-rules="
@@ -89,13 +140,14 @@ class BrowserConsoleVerifier:
                 ) from error
             try:
                 context = browser.new_context(
-                    locale="en-US", viewport={"width": 1440, "height": 1100},
-                    ignore_https_errors=not os.getenv("FLOWGENT_E2E_WEB_URL"),
+                    locale="en-US",
+                    viewport={"width": 1440, "height": 1100},
                 )
                 self.page = context.new_page()
                 fixture_route = return_path is None
                 return_path = (
-                    return_path or f"/{self.web_namespace}/{self.fixture_agent_graph_id}"
+                    return_path
+                    or f"/{self.web_namespace}/{self.fixture_agent_graph_id}"
                 )
                 self.page.goto(
                     f"{self.origin}{return_path}",
@@ -183,7 +235,24 @@ class BrowserConsoleVerifier:
         # The login page may still finish its native OIDC navigation. Inspect
         # the same browser context's cookies through the Gateway without
         # evaluating JavaScript in a document that is being replaced.
-        session_after = page.request.get(f"{self.origin}/auth/session").status
+        origin = urlsplit(self.origin)
+        cookie_header = "; ".join(
+            f"{cookie['name']}={cookie['value']}"
+            for cookie in page.context.cookies(f"{self.origin}/auth/session")
+        )
+        connection = http.client.HTTPSConnection(
+            origin.hostname,
+            origin.port or 443,
+            timeout=10,
+            context=ssl.create_default_context(cadata=self.gateway_ca),
+        )
+        try:
+            connection.request(
+                "GET", "/auth/session", headers={"Cookie": cookie_header}
+            )
+            session_after = connection.getresponse().status
+        finally:
+            connection.close()
         if session_after != 401:
             raise RuntimeError(
                 f"AuthGuard retained the session after Flowgent sign-out: HTTP {session_after}"
@@ -196,43 +265,45 @@ class BrowserConsoleVerifier:
 
     def acceptance_password_login(self) -> None:
         """Exercise the retained human account through the real Hosted Login form."""
-        if self.context.deployer != "k8s":
-            self.details.append(
-                "LDAP acceptance-account browser proof is K8s-only; Docker OAuth proof passed"
-            )
-            return
-        from verifier.infra._authguard import ACCEPTANCE_SECRET
+        from verifier.infra._account import next_totp
+        from verifier.infra._authguard import AuthGuardRuntime, NATIVE_ACCEPTANCE_SECRET
 
-        result = subprocess.run(
-            [
-                "kubectl",
-                "get",
-                "secret",
-                ACCEPTANCE_SECRET,
-                "-n",
-                config.AUTHGUARD_NAMESPACE,
-                "-o",
-                "json",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        if result.returncode != 0:
-            raise RuntimeError("retained acceptance credential Secret is unavailable")
-        encoded = json.loads(result.stdout).get("data", {})
-        username = base64.b64decode(encoded.get("username", "")).decode()
-        password = base64.b64decode(encoded.get("password", "")).decode()
-        if not username or not password:
-            raise RuntimeError("retained acceptance credentials are incomplete")
+        if self.context.deployer == "docker":
+            from verifier.infra._docker import (
+                FlowgentDockerDeployment,
+                NATIVE_ACCEPTANCE_FILE,
+            )
+
+            account = json.loads(NATIVE_ACCEPTANCE_FILE.read_text())
+            persist = FlowgentDockerDeployment._persist_native_account
+        else:
+            account = AuthGuardRuntime._existing_secret_data(
+                config.AUTHGUARD_NAMESPACE, NATIVE_ACCEPTANCE_SECRET
+            )
+
+            def persist(updated):
+                AuthGuardRuntime._persist_secret(
+                    config.AUTHGUARD_NAMESPACE, NATIVE_ACCEPTANCE_SECRET, updated
+                )
+
+        if not all(
+            account.get(key)
+            for key in ("email", "password", "totp-secret", "totp-counter")
+        ):
+            raise RuntimeError(
+                "retained password acceptance credentials are incomplete"
+            )
 
         page = self.browser_page
-        expect(page.get_by_test_id("login-password-submit")).to_be_visible()
-        expect(page.get_by_test_id("login-totp")).to_have_count(0)
-        page.get_by_test_id("login-id").fill(username)
-        page.get_by_test_id("login-password").fill(password)
+        page.get_by_test_id("login-method-password").click()
+        expect(page.get_by_test_id("login-totp")).to_be_visible()
+        page.get_by_test_id("login-id").fill(account["email"])
+        page.get_by_test_id("login-password").fill(account["password"])
+        counter, proof = next_totp(account["totp-secret"], int(account["totp-counter"]))
+        page.get_by_test_id("login-totp").fill(proof)
         page.get_by_test_id("login-password-submit").click()
         page.wait_for_url(f"{self.origin}/dashboard", timeout=20_000)
+        persist(account | {"totp-counter": str(counter)})
         expect(
             page.get_by_role("button", name="Account menu", exact=True)
         ).to_be_visible()
@@ -254,13 +325,15 @@ class BrowserConsoleVerifier:
             or runtime_namespace != self.web_namespace
         ):
             raise RuntimeError(
-                "LDAP acceptance login did not traverse the complete security chain: "
+                "Password/TOTP acceptance login did not traverse the complete security chain: "
                 f"session={session_status}, protected_graph={protected_status}, "
                 f"runtime_namespace={runtime_namespace}"
             )
-        self.screenshot("UI-48", "LDAP password acceptance login without TOTP")
+        self.screenshot(
+            "UI-48", "Invitation-activated password and TOTP acceptance login"
+        )
         self.details.append(
-            "Hosted Login omitted TOTP, accepted the retained password account, established "
+            "Hosted Login accepted the invitation-activated account with password and TOTP, established "
             "a canonical cookie, loaded the authorized runtime namespace, and accessed the "
             "fixture through Envoy plus Flowgent AuthZ"
         )
