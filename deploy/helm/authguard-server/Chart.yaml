@@ -1,0 +1,9 @@
+apiVersion: v2
+name: authguard
+type: application
+version: 0.1.0
+dependencies:
+  - name: authguard-charts
+    alias: server
+    version: "6.2.0"
+    repository: oci://ghcr.io/wl4g

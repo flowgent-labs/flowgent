@@ -8,13 +8,14 @@ info:
 servers:
   - url: /api/v1
 paths:
-  /{namespace}/agent-graphs:
+  /{namespace}/graphs:
     get:
       operationId: listAgentGraphs
       summary: List stable AgentGraphs at their current revision
       parameters: [{ $ref: '#/components/parameters/Namespace' }]
       responses:
         '200': { $ref: '#/components/responses/AgentGraphList' }
+  /{namespace}/agent-graphs:
     post:
       operationId: createAgentGraph
       summary: Create a AgentGraph and immutable revision 1

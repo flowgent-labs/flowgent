@@ -1,72 +1,26 @@
-# AuthGuard Integration Boundary
+# AuthGuard integration
 
-Flowgent does not implement authentication, identity federation, sessions,
-roles, policies, API keys, or authorization decisions. Those responsibilities
-belong to AuthGuard and its Envoy Gateway integration.
+Flowgent uses AuthGuard **6.2.0**. The Go SDK is pinned to release commit `5d10a4a97fd9`. The Helm dependency is published at `oci://ghcr.io/wl4g/authguard-charts`. Its OCI manifest digest is `sha256:ae024157f2d83e2f118c055cea06d8631ad072d1989e11d9fcea06d28758d5aa`. Both Helm locks and both packaged dependencies are checked in.
 
-The Flowgent API uses the official `authguard/sdk/golang` module, pinned to the
-2.3.7 source commit `8cbce778d9a0`. `AuthguardAuthzClient` supplies the access filter
-for the gateway's signed context. Flowgent calls `CurrentScopeForAction` for
-the HTTP operation, preventing a READ context from being reused for an update
-or delete. The adapter compiles AuthGuard grants
-for `urn:iam:prod:flowgent:global:<tenant>:namespace/<namespace>/**` into a
-`FlowgentSqlScope` that embeds the official `model.SqlScope`; repositories
-append it to business queries. Each repository declares its concrete resource
-path (for example `graphs/{agent_graph_id}` or
-`runs/{graph_run_id}/node-runs/{node_run_id}`). The signed request `resource_urn`
-selects the matching mapping before the SDK compiles allow and deny grants, so
-aliases that share a table cannot authorize one another. Reads, updates, and
-deletes include the compiled predicate; creates and upserts validate the
-candidate row inside a query or transaction. When the
-Helm integration is disabled, `FlowgentSqlScope` is a no-op so Flowgent has no
-mandatory runtime dependency on AuthGuard.
+| Mode | Server | Integration |
+|---|---:|---:|
+| Standalone | false | false |
+| Bundled IAM | true | true |
+| Shared IAM | false | true |
 
-The API Service is `ClusterIP` by default. Public clients must enter through the
-AuthGuard-managed gateway and the protected `:9999` listener; missing, invalid,
-expired, action-mismatched, or conflicting AuthGuard context always fails
-closed. Controller, JM, TM, Sandbox, and Notifier use a separate `:9990`
-control-plane listener with a dummy SDK scope. That listener implements no
-Flowgent authentication and must never be attached to a public Gateway.
+The two values are `authguard.server.enabled` and `authguard.integration.enabled`. Standalone is the default. The bundled overlay deploys AuthGuard and its registered Flowgent Application. The shared overlay enables the Flowgent integration against an operator-managed IAM. [Bundled values](../../deploy/helm/flowgent/values-bundled-iam.yaml) · [Shared values](../../deploy/helm/flowgent/values-shared-iam.yaml)
 
-When AuthGuard and Flowgent run in different namespaces, the Flowgent namespace
-MUST explicitly grant the AuthGuard `SecurityPolicy` permission to target its
-protected `HTTPRoute` through a Gateway API `ReferenceGrant`. The E2E topology
-installs AuthGuard as a separate release in
-`e2e-flowgent-authguard-system`, synchronizes only the adapter secret into the
-Flowgent namespace, and keeps the same-origin Hosted Login and account-security
-routes behind the gateway. The production chart can instead own the optional
-AuthGuard dependency through `authguard-middleware.enabled`.
+## Deployment
 
-LDAP discovery, GitHub login, hosted login, principal lifecycle, roles,
-policies, and audit decisions are configured and operated in AuthGuard. The
-Flowgent Helm chart only controls whether the AuthGuard dependency is deployed
-and supplies the adapter resource mapping and SDK signing-key environment.
+- Provide cert-manager, Gateway API, and an Envoy Gateway controller. Use the platform issuer with `global.pki.issuerRef`, or set `authguard.integration.pki.issuerRef` for Flowgent. In bundled mode the included AuthGuard CA can issue the Flowgent leaf certificates. Apply and wait for the chart-owned PKI resources before installing workloads when bootstrapping a new Gateway.
+- Set the Application ID, HTTPS issuer, exact hostnames, and Gateway under `authguard.integration`. The bundled example uses `flowgent.wl4g.com`. Change its OIDC issuer, client callback, Application hosts and allowed return URIs together when using a different domain. Supply the canonical JWKS ConfigMap and enable the approved authentication providers in the environment's AuthGuard runtime configuration.
+- Create the AuthN and AuthZ role Secrets with their own `env` payloads. AuthN receives its canonical signing key and provider credentials. AuthZ receives its policy API credential, canonical **public** key, scope HMAC, and re-signing **private** key. The Flowgent verifier Secret contains the paired Base64-encoded PEM **public** key and the scope HMAC. The business Pods mount the AuthZ CA when an opaque scope gRPC endpoint is configured.
+- In shared IAM, have the operator publish the Application, OAuth client and policy bindings, and make the active SecurityPolicy select Flowgent's API HTTPRoute. For a cross-namespace SecurityPolicy, set `gateway.policyNamespace` so Flowgent creates the ReferenceGrant. The Gateway HTTPS listener must accept Flowgent's namespace. When separate-origin remote routes are required, configure the approved AuthGuard Web, AuthN and AuthZ backendRefs under `authguard.integration.remoteBackends` and arrange backend TLS trust and any cross-namespace Service grants with the operator.
 
-The locked middleware dependency is `authguard-charts` 2.3.7 from
-`oci://ghcr.io/wl4g`. Metadata uses the v2 `bizApp`, `federation`, and typed
-`standalone` capabilities. User ceremonies establish an AS session; business
-tokens and the canonical browser cookie are issued only through native
-Authorization Code + S256 PKCE. The local E2E registers the `flowgent` public
-client at its localhost Gateway origin; production registration must use the
-real HTTPS issuer `https://flowgent.wl4g.com` and its exact callback URI.
+## Request and session handling
 
-The React host loads the ESM remote `/auth/assets/authguard-remoteEntry.js` on
-that same Gateway origin. Both the business sidebar and profile dropdown enter
-`/access-management/*`; the host header remains mounted and the remote owns the
-management sidebar. The three independent profile imports synchronize all seven
-remote locales and light/dark/system preferences. Business copy currently has
-English/Chinese resources and falls back to English for the other locales.
-Return navigation restores the previous business URL, with `/dashboard` as the
-direct-link fallback. Remote failures preserve a return action. Management API
-requests use the Chart's `/auth/management/api/*` route and the remote's explicit
-credential contract; the host never copies the shared service token into a
-bundle or browser storage. The account-security page uses the user's session.
+The Go SDK validates the AuthZ re-signed Bearer token with `ForApplication`, binds the token principal to the signed scope, and verifies the scope for the HTTP method and path. Business policies use URNs such as `urn:iam:prod:flowgent:flowgent-api:api/v1/*/graphs/**`. The graph collection uses `GET /api/v1/{namespace}/graphs` so the `graphs` segment can serve as the AuthGuard row-filter key. Publish route policies and RoleBindings through the AuthGuard management API. Flowgent maps the effective URNs to its existing repository SQL scope, using bound parameters for row restrictions. Envoy sends public API traffic to the protected :9999 port. The :9990 listener is reserved for the trusted control plane. A protected A2A endpoint uses `/api/v1/<namespace>/a2a` and a dedicated `a2a` resource type. Its signed namespace also bounds the RPC payload.
 
-
-The OCI chart manifest is
-`sha256:4cc812ef105f7f5220b55f53dd9668996c5390fce457325ded5a00a8d2a27da9`;
-the vendored tgz SHA-256 is
-`d47682652c94dd1d5ad63edd880a9fbce758c43fb0f74d5ed009a99574b25895`, matching
-the upstream v2.3.7 GitHub Release asset.
+The same Web image reads the integration flag from `/runtime-config.json`. In IAM mode it loads Access Management, Profile and the selected preference items from the business Gateway on demand. The host header remains mounted during remote navigation. With a same-origin issuer AuthGuard handles Authorization Code + S256 PKCE and sets the canonical HttpOnly cookie. For a distinct issuer, register an Authorization Code public client with `browser_session: false`, scopes `openid profile api`, and the exact `/authguard/oidc/callback` HTTPS URI on Flowgent. Flowgent keeps the resulting access token in memory and sends it to its Gateway and embedded remotes. The host uses the issuer's end-session endpoint when advertised and otherwise prompts for fresh authentication after discarding its session.
 
 [中文](authguard-integration_ZH.md)

@@ -38,7 +38,9 @@ class BrowserConsoleVerifier:
         explicit_origin = os.getenv("FLOWGENT_E2E_WEB_URL", "").rstrip("/")
         if explicit_origin:
             return explicit_origin
-        return f"http://localhost:{config.LOCAL_GATEWAY_PORT}"
+        from verifier.infra._authguard import AUTHN_ISSUER
+
+        return AUTHN_ISSUER
 
     @property
     def mock_github_host(self) -> str:
@@ -87,7 +89,8 @@ class BrowserConsoleVerifier:
                 ) from error
             try:
                 context = browser.new_context(
-                    locale="en-US", viewport={"width": 1440, "height": 1100}
+                    locale="en-US", viewport={"width": 1440, "height": 1100},
+                    ignore_https_errors=not os.getenv("FLOWGENT_E2E_WEB_URL"),
                 )
                 self.page = context.new_page()
                 fixture_route = return_path is None
@@ -195,7 +198,7 @@ class BrowserConsoleVerifier:
         """Exercise the retained human account through the real Hosted Login form."""
         if self.context.deployer != "k8s":
             self.details.append(
-                "Standalone acceptance-account browser proof is K8s-only; Docker OAuth proof passed"
+                "LDAP acceptance-account browser proof is K8s-only; Docker OAuth proof passed"
             )
             return
         from verifier.infra._authguard import ACCEPTANCE_SECRET
@@ -251,11 +254,11 @@ class BrowserConsoleVerifier:
             or runtime_namespace != self.web_namespace
         ):
             raise RuntimeError(
-                "standalone acceptance login did not traverse the complete security chain: "
+                "LDAP acceptance login did not traverse the complete security chain: "
                 f"session={session_status}, protected_graph={protected_status}, "
                 f"runtime_namespace={runtime_namespace}"
             )
-        self.screenshot("UI-48", "Standalone password acceptance login without TOTP")
+        self.screenshot("UI-48", "LDAP password acceptance login without TOTP")
         self.details.append(
             "Hosted Login omitted TOTP, accepted the retained password account, established "
             "a canonical cookie, loaded the authorized runtime namespace, and accessed the "

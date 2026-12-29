@@ -176,7 +176,7 @@ class E2ES21ApiserverVerifier(BaseVerifier):
         fetched = self.request("GET", f"{base}/{name}")
         if fetched.get("id") != stable_id or fetched.get("name") != name:
             raise AssertionError(f"AgentGraph GET changed identity: {fetched}")
-        listed = self.request("GET", base)
+        listed = self.request("GET", f"/api/v1/{NAMESPACE}/graphs")
         if not any(
             item.get("id") == stable_id and item.get("name") == name for item in listed
         ):

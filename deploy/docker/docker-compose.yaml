@@ -90,13 +90,16 @@ services:
       replicas: ${ENVOY_ENABLED:-1}
     restart: unless-stopped
   authguard-authn:
-    image: ${AUTHGUARD_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard:2.3.7}
+    image: ${AUTHGUARD_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard:6.2.0}
     command:
     - --config
     - /etc/authguard/authguard.yaml
+    - --env-file
+    - /run/secret/authguard/authn.env
     - authn
     volumes:
     - ${AUTHGUARD_CONFIG:-./config/authguard.yaml}:/etc/authguard/authguard.yaml:ro
+    - ${AUTHGUARD_AUTHN_ENV:-./config/authguard-authn.env}:/run/secret/authguard/authn.env:ro
     ports:
     - 127.0.0.1:${AUTHN_PORT:-18082}:8082
     - 127.0.0.1:${AUTHN_MGMT_PORT:-18083}:9091
@@ -105,13 +108,16 @@ services:
       replicas: ${AUTHGUARD_ENABLED:-0}
     restart: unless-stopped
   authguard-authz:
-    image: ${AUTHGUARD_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard:2.3.7}
+    image: ${AUTHGUARD_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard:6.2.0}
     command:
     - --config
     - /etc/authguard/authguard.yaml
+    - --env-file
+    - /run/secret/authguard/authz.env
     - authz
     volumes:
     - ${AUTHGUARD_CONFIG:-./config/authguard.yaml}:/etc/authguard/authguard.yaml:ro
+    - ${AUTHGUARD_AUTHZ_ENV:-./config/authguard-authz.env}:/run/secret/authguard/authz.env:ro
     ports:
     - 127.0.0.1:${AUTHZ_API_PORT:-19090}:9090
     - 127.0.0.1:${AUTHZ_MGMT_PORT:-19091}:9091
@@ -120,8 +126,9 @@ services:
       replicas: ${AUTHGUARD_ENABLED:-0}
     restart: unless-stopped
   authguard-web:
-    image: ${AUTHGUARD_WEB_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard-web:2.3.7}
+    image: ${AUTHGUARD_WEB_IMAGE:-registry.cn-shenzhen.aliyuncs.com/wl4g/ghcr.io_wl4g_authguard-web:6.2.0}
     volumes:
+    - ${AUTHGUARD_WEB_TLS_DIR:-./config/authguard-web-tls}:/etc/authguard/tls:ro
     - ${FLOWGENT_REPO_DIR:-../..}/deploy/helm/flowgent/files/authguard-theme:/usr/share/nginx/html/assets/themes/custom:ro
     platform: ${FLOWGENT_PLATFORM:-linux/amd64}
     deploy:
@@ -156,6 +163,9 @@ services:
   web:
     image: ${FLOWGENT_WEB_IMAGE:-localhost/flowgent-web:latest}
     environment:
+      FLOWGENT_AUTHGUARD_ENABLED: ${FLOWGENT_AUTHGUARD_ENABLED:-false}
+      FLOWGENT_AUTHGUARD_ISSUER: ${FLOWGENT_AUTHGUARD_ISSUER:-}
+      FLOWGENT_AUTHGUARD_APPLICATION_ID: ${FLOWGENT_AUTHGUARD_APPLICATION_ID:-}
       FLOWGENT_API_UPSTREAM: http://flowgent:9999
     ports:
     - 127.0.0.1:${WEB_PORT:-3000}:8080

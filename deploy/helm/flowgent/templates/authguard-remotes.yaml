@@ -1,0 +1,31 @@
+{{- $integration := .Values.authguard.integration -}}
+{{- if and .Values.application.enabled $integration.enabled (not .Values.authguard.server.enabled) $integration.remoteBackends }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "flowgent.fullname" . }}-authguard-remotes
+spec:
+  parentRefs:
+    {{- include "flowgent.authguardRouteParent" . | nindent 4 }}
+  hostnames:
+    {{- toYaml $integration.hostnames | nindent 4 }}
+  rules:
+    - matches:
+        - path: { type: PathPrefix, value: /auth/assets }
+          method: GET
+      backendRefs:
+        - {{- required "authguard.integration.remoteBackends.web is required" $integration.remoteBackends.web | toYaml | nindent 10 }}
+    - matches:
+        - path: { type: PathPrefix, value: /auth }
+        - path: { type: Exact, value: /.well-known/authn.json }
+      backendRefs:
+        - {{- required "authguard.integration.remoteBackends.authn is required" $integration.remoteBackends.authn | toYaml | nindent 10 }}
+    - matches:
+        - path: { type: PathPrefix, value: /auth/management/api }
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path: { type: ReplacePrefixMatch, replacePrefixMatch: /api }
+      backendRefs:
+        - {{- required "authguard.integration.remoteBackends.authz is required" $integration.remoteBackends.authz | toYaml | nindent 10 }}
+{{- end }}

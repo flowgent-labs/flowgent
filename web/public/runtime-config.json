@@ -1,3 +1,4 @@
 {
-  "defaultNamespace": "default"
+  "defaultNamespace": "default",
+  "authguardEnabled": false
 }

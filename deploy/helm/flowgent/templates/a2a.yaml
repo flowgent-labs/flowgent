@@ -42,6 +42,7 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
           volumeMounts:
+            {{- include "flowgent.authguardScopeMount" . | nindent 12 }}
             - name: config
               mountPath: /etc/flowgent
 {{ if or .Values.runtime.secrets.gcp.enabled .Values.runtime.secrets.aws.enabled }}
@@ -56,6 +57,7 @@ spec:
             initialDelaySeconds: 10
             periodSeconds: 30
       volumes:
+        {{- include "flowgent.authguardScopeVolume" . | nindent 8 }}
         - name: config
           configMap:
             name: {{ include "flowgent.fullname" . }}-config

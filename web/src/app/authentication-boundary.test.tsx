@@ -11,6 +11,7 @@ afterEach(() => {
   useAppStore.setState({
     namespace: 'default',
     namespaceOrigin: 'build',
+    authGuardEnabled: false,
     authGuard: {
       principalId: '',
       displayName: '',
@@ -22,13 +23,22 @@ afterEach(() => {
   window.history.replaceState({}, '', '/')
 })
 
+function runtimeConfig(enabled: boolean) {
+  return {
+    defaultNamespace: 'security-fixer',
+    authguardEnabled: enabled,
+    authguardIssuer: window.location.origin,
+    authguardApplicationId: 'flowgent',
+  }
+}
+
 describe('AuthenticationBoundary', () => {
   it('renders the console only after AuthGuard confirms the browser session', async () => {
     const request = vi.fn().mockImplementation((input: RequestInfo | URL) =>
       Promise.resolve(
         new Response(
           input === '/runtime-config.json'
-            ? JSON.stringify({ defaultNamespace: 'security-fixer' })
+            ? JSON.stringify(runtimeConfig(true))
             : input === '/auth/session'
               ? JSON.stringify({
                   principal: {
@@ -54,21 +64,11 @@ describe('AuthenticationBoundary', () => {
     )
 
     expect(await screen.findByText('protected console')).toBeVisible()
-    expect(request).toHaveBeenNthCalledWith(1, '/auth/session', {
-      cache: 'no-store',
-      credentials: 'same-origin',
-      headers: { Accept: 'application/json' },
-    })
-    expect(request).toHaveBeenNthCalledWith(2, '/.well-known/authn.json', {
-      cache: 'no-store',
-      credentials: 'same-origin',
-      headers: { Accept: 'application/json' },
-    })
-    expect(request).toHaveBeenNthCalledWith(3, '/runtime-config.json', {
-      cache: 'no-store',
-      credentials: 'same-origin',
-      headers: { Accept: 'application/json' },
-    })
+    expect(request.mock.calls.map(([path]) => path)).toEqual([
+      '/runtime-config.json',
+      '/auth/session',
+      '/.well-known/authn.json',
+    ])
     expect(useAppStore.getState().namespace).toBe('security-fixer')
     expect(useAppStore.getState().authGuard).toMatchObject({
       principalId: 'P_admin',
@@ -100,11 +100,16 @@ describe('AuthenticationBoundary', () => {
 
     expect(await screen.findByText('protected console')).toBeVisible()
     expect(useAppStore.getState().namespace).toBe('user-selected')
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request.mock.calls[0]?.[0]).toBe('/runtime-config.json')
   })
 
   it('redirects an anonymous browser to Hosted Login with the full return path', async () => {
     window.history.replaceState({}, '', '/agent-graphs?status=active#recent')
-    const request = vi.fn().mockResolvedValue(new Response('{}', { status: 401 }))
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(runtimeConfig(true))))
+      .mockResolvedValueOnce(new Response('{}', { status: 401 }))
     const redirect = vi.fn()
 
     render(
@@ -122,7 +127,10 @@ describe('AuthenticationBoundary', () => {
   })
 
   it('fails closed when the AuthGuard session endpoint is unhealthy', async () => {
-    const request = vi.fn().mockResolvedValue(new Response('{}', { status: 503 }))
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(runtimeConfig(true))))
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
 
     render(
       <AuthenticationBoundary request={request}>

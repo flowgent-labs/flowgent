@@ -1,0 +1,81 @@
+{{- if and .Values.application.enabled .Values.authguard.integration.enabled }}
+{{- $integration := .Values.authguard.integration }}
+{{- $applicationID := required "authguard.integration.applicationId is required" $integration.applicationId }}
+{{- $issuer := required "authguard.integration.issuer is required" $integration.issuer }}
+{{- if not (regexMatch "^https://[a-z0-9.-]+(:[0-9]+)?$" $issuer) }}
+{{- fail "authguard.integration.issuer must be an HTTPS origin" }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9-]{1,64}$" $applicationID) }}
+{{- fail "authguard.integration.applicationId must be an Application ID" }}
+{{- end }}
+{{- $_ := required "authguard.integration.hostnames is required" $integration.hostnames }}
+{{- $globalPKI := get .Values.global "pki" | default dict }}
+{{- $issuerRef := coalesce $integration.pki.issuerRef $globalPKI.issuerRef }}
+{{- if and (not $issuerRef) .Values.authguard.server.enabled }}
+  {{- $server := .Subcharts.authguard.Subcharts.server }}
+  {{- $name := printf "%s-ca" (include "authguard.fullname" $server) }}
+  {{- $issuerRef = coalesce (dig "certmanager" "pki" "issuerRef" (dict) .Values.authguard.server) (dict "name" $name "kind" "Issuer" "group" "cert-manager.io") }}
+{{- end }}
+{{- $issuerRef = required "authguard.integration.pki.issuerRef or global.pki.issuerRef is required for shared IAM" $issuerRef }}
+{{- $root := . }}
+{{- range $component := list "apiserver" "web" }}
+{{- if (index $root.Values $component).enabled }}
+{{- $service := printf "%s-%s" (include "flowgent.fullname" $root) $component }}
+{{- $hostname := printf "%s.%s.svc" $service $root.Release.Namespace }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $service }}-tls
+  labels:
+    {{- include "flowgent.labels" $root | nindent 4 }}
+  annotations:
+    meta.helm.sh/release-name: {{ $root.Release.Name | quote }}
+    meta.helm.sh/release-namespace: {{ $root.Release.Namespace | quote }}
+spec:
+  secretName: {{ $service }}-tls
+  issuerRef:
+    {{- toYaml $issuerRef | nindent 4 }}
+  dnsNames:
+    - {{ $hostname | quote }}
+  {{- with $integration.pki.loopbackIPs }}
+  ipAddresses:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  usages:
+    - server auth
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: {{ $service }}
+spec:
+  targetRefs:
+    - group: ""
+      kind: Service
+      name: {{ $service }}
+      sectionName: {{ ternary "rest" "http" (eq $component "apiserver") }}
+  validation:
+    hostname: {{ $hostname | quote }}
+    caCertificateRefs:
+      - group: ""
+        kind: Secret
+        name: {{ $service }}-tls
+{{- if eq $component "web" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $service }}-tls
+data:
+  tls.conf: |
+    listen 8443 ssl;
+    ssl_certificate /etc/flowgent-edge/tls.crt;
+    ssl_certificate_key /etc/flowgent-edge/tls.key;
+    proxy_ssl_trusted_certificate /etc/flowgent-api-ca/ca.crt;
+    proxy_ssl_verify on;
+    proxy_ssl_server_name on;
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

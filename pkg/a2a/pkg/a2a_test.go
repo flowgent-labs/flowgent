@@ -97,7 +97,7 @@ func TestHTTPServerStandardProtocolUsesPrivateAPIServerChannel(t *testing.T) {
 	var propagatedAuthorization string
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		propagatedAuthorization = r.Header.Get("Authorization")
-		if r.URL.Path != "/api/v1/team-a/agent-graphs" {
+		if r.URL.Path != "/api/v1/team-a/graphs" {
 			http.NotFound(w, r)
 			return
 		}

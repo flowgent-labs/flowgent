@@ -43,7 +43,19 @@ spec:
             {{- include "flowgent.internalEnv" . | nindent 12 }}
             {{- include "flowgent.authguardAdapterEnv" . | nindent 12 }}
             {{- include "flowgent.notificationSecretEnv" . | nindent 12 }}
+            {{- if .Values.authguard.integration.enabled }}
+            - name: FLOWGENT__SERVER__TLS_CERT_FILE
+              value: /etc/flowgent-edge/tls.crt
+            - name: FLOWGENT__SERVER__TLS_KEY_FILE
+              value: /etc/flowgent-edge/tls.key
+            {{- end }}
           volumeMounts:
+            {{- include "flowgent.authguardScopeMount" . | nindent 12 }}
+            {{- if .Values.authguard.integration.enabled }}
+            - name: edge-tls
+              mountPath: /etc/flowgent-edge
+              readOnly: true
+            {{- end }}
             - name: config
               mountPath: /etc/flowgent
 {{ if or .Values.runtime.secrets.gcp.enabled .Values.runtime.secrets.aws.enabled }}
@@ -55,9 +67,16 @@ spec:
             httpGet:
               path: /_/healthz
               port: rest
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.authguard.integration.enabled }}
             initialDelaySeconds: 10
             periodSeconds: 30
       volumes:
+        {{- include "flowgent.authguardScopeVolume" . | nindent 8 }}
+        {{- if .Values.authguard.integration.enabled }}
+        - name: edge-tls
+          secret:
+            secretName: {{ include "flowgent.fullname" . }}-apiserver-tls
+        {{- end }}
         - name: config
           configMap:
             name: {{ include "flowgent.fullname" . }}-config
@@ -96,7 +115,7 @@ spec:
 {{- if and (eq (.Values.apiserver.service.type | default "ClusterIP") "NodePort") .Values.apiserver.service.nodePorts.mgmt }}
       nodePort: {{ .Values.apiserver.service.nodePorts.mgmt }}
 {{- end }}
-{{- if .Values.apiserver.route.enabled }}
+{{- if or .Values.authguard.integration.enabled .Values.apiserver.route.enabled }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -104,15 +123,21 @@ metadata:
   name: {{ .Values.apiserver.route.name }}
   labels:
     {{- include "flowgent.labels" . | nindent 4 }}
+    {{- if .Values.authguard.integration.enabled }}
     authguard.io/protected: "true"
+    {{- end }}
 spec:
   parentRefs:
+    {{- if .Values.authguard.integration.enabled }}
+    {{- include "flowgent.authguardRouteParent" . | nindent 4 }}
+    {{- else }}
     - name: {{ required "apiserver.route.gatewayName is required" .Values.apiserver.route.gatewayName }}
       {{- with .Values.apiserver.route.gatewayNamespace }}
       namespace: {{ . | quote }}
       {{- end }}
       sectionName: {{ .Values.apiserver.route.sectionName }}
-  {{- with .Values.apiserver.route.hostnames }}
+    {{- end }}
+  {{- with ternary .Values.authguard.integration.hostnames .Values.apiserver.route.hostnames .Values.authguard.integration.enabled }}
   hostnames:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -124,7 +149,8 @@ spec:
       backendRefs:
         - name: {{ include "flowgent.fullname" . }}-apiserver
           port: {{ .Values.apiserver.service.restPort }}
-{{- with .Values.apiserver.route.gatewayNamespace }}
+{{- if .Values.authguard.integration.enabled }}
+{{- with .Values.authguard.integration.gateway.policyNamespace }}
 ---
 # A selector-based SecurityPolicy may target an HTTPRoute in another namespace
 # only when the target namespace grants that reference explicitly.
@@ -143,6 +169,7 @@ spec:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
       name: {{ $.Values.apiserver.route.name }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

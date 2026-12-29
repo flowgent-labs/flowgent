@@ -1,4 +1,4 @@
-{{- if and .Values.application.enabled .Values.envoy.enabled (not (index .Values "authguard-middleware").enabled) (not (index .Values "authguard-middleware").adapter.enabled) }}
+{{- if and .Values.application.enabled .Values.envoy.enabled (not .Values.authguard.integration.enabled) }}
 {{- $name := printf "%s-envoy" (include "flowgent.fullname" .) }}
 apiVersion: v1
 kind: ConfigMap

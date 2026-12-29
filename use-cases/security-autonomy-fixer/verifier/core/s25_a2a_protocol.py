@@ -18,7 +18,9 @@ import time
 import uuid
 from typing import Any
 
-from verifier.infra._authguard import AUTH_SECRET
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+from verifier.infra._authguard import AUTH_SECRET, AUTHZ_SECRET, AuthGuardRuntime
 from util.constant import E2EOtherDefinitions as config
 from util.report import VerificationResult
 
@@ -62,20 +64,20 @@ class E2ES25A2AProtocolVerifier(BaseVerifier):
             )
             signing_key = base64.b64decode(result.stdout).decode()
         now = int(time.time())
+        resource = f"urn:iam:prod:flowgent:a2a:api/v1/{NAMESPACE}/a2a"
         access_context = {
-            "version": 3,
+            "version": 5,
             "principal_id": "principal-e2e-a2a",
             "action": "flowgent.api.operate",
-            "resource_urn": (
-                f"urn:iam:prod:flowgent:global:example-corp:namespace/{NAMESPACE}/a2a"
-            ),
-            "allow_resource_urns": [
-                f"urn:iam:prod:flowgent:global:example-corp:namespace/{NAMESPACE}/**"
+            "resource_urn": resource,
+            "allow_resource_urns": [resource],
+            "policies": [
+                {"urn": resource, "scope": "flowgent.api.operate", "method": "POST"}
             ],
             "deny_resource_urns": [],
             "policy_revision": 1,
             "issued_at_epoch_seconds": now,
-            "expires_at_epoch_seconds": now + 900,
+            "expires_at_epoch_seconds": now + 30,
         }
         encoded = E2ES25A2AProtocolVerifier._b64url(
             json.dumps(access_context, separators=(",", ":")).encode()
@@ -87,6 +89,36 @@ class E2ES25A2AProtocolVerifier(BaseVerifier):
             ).digest()
         )
         return f"{signing_input}.{signature}"
+
+    @staticmethod
+    def _gateway_token() -> str:
+        pem = os.getenv("FLOWGENT_E2E_A2A_RESIGN_KEY")
+        if not pem:
+            role = AuthGuardRuntime._existing_secret_data(
+                config.AUTHGUARD_NAMESPACE, AUTHZ_SECRET
+            )
+            encoded = dict(line.split("=", 1) for line in role["env"].splitlines())
+            pem = base64.b64decode(
+                encoded["AG_AUTHN_RESIGN_PRIVATE_KEY_BASE64"]
+            ).decode()
+        key = serialization.load_pem_private_key(pem.encode(), password=None)
+        header = E2ES25A2AProtocolVerifier._b64url(b'{"alg":"RS256"}')
+        payload = E2ES25A2AProtocolVerifier._b64url(
+            json.dumps(
+                {
+                    "iss": "authguard-authz",
+                    "aud": "flowgent",
+                    "sub": "principal-e2e-a2a",
+                    "principal_id": "principal-e2e-a2a",
+                    "authguardOrigin": True,
+                    "exp": int(time.time()) + 60,
+                },
+                separators=(",", ":"),
+            ).encode()
+        )
+        body = f"{header}.{payload}"
+        signature = key.sign(body.encode(), padding.PKCS1v15(), hashes.SHA256())
+        return f"Bearer {body}.{E2ES25A2AProtocolVerifier._b64url(signature)}"
 
     @staticmethod
     def _result_payload(task: dict) -> Any:
@@ -105,7 +137,11 @@ class E2ES25A2AProtocolVerifier(BaseVerifier):
     @staticmethod
     def _rpc(method: str, params: dict) -> dict:
         response = SESSION.post(
-            A2A,
+            f"{A2A}/api/v1/{NAMESPACE}/a2a",
+            headers={
+                "x-authguard-context": E2ES25A2AProtocolVerifier._authguard_context(),
+                "Authorization": E2ES25A2AProtocolVerifier._gateway_token(),
+            },
             json={
                 "jsonrpc": "2.0",
                 "id": uuid.uuid4().hex,
@@ -169,10 +205,6 @@ class E2ES25A2AProtocolVerifier(BaseVerifier):
     @staticmethod
     def _verify_scenario():
         print("  Scenario 25: standard A2A JSON-RPC + real GraphRun")
-
-        SESSION.headers["x-authguard-context"] = (
-            E2ES25A2AProtocolVerifier._authguard_context()
-        )
 
         health = SESSION.get(f"{A2A}/_/healthz", timeout=5)
         assert health.status_code == 200, f"A2A health failed: {health.status_code}"

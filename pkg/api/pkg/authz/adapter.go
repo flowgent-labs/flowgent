@@ -30,9 +30,10 @@ const (
 // Adapter validates the signed context delivered by AuthGuard and translates
 // its grants into the storage-owned FlowgentSqlScope boundary.
 type Adapter struct {
-	enabled bool
-	filter  guardfilter.AccessFilter
-	mapping guardmodel.ResourceSQLMapping
+	enabled   bool
+	filter    guardfilter.AccessFilter
+	mapping   guardmodel.ResourceSQLMapping
+	partition string
 }
 
 func NewAdapter(cfg config.AuthGuardAdapterConfig) (*Adapter, error) {
@@ -49,18 +50,27 @@ func NewAdapter(cfg config.AuthGuardAdapterConfig) (*Adapter, error) {
 		return nil, fmt.Errorf("authguard_adapter.tenant is required when the adapter is enabled")
 	}
 
-	resolver, err := guardaccess.NewHeaderAccessContextResolverFromEnv()
+	applicationID := strings.TrimSpace(cfg.ApplicationID)
+	if applicationID == "" {
+		return nil, fmt.Errorf("authguard_adapter.application_id is required when the adapter is enabled")
+	}
+	client, err := guardauthz.NewAuthguardAuthzClientFromEnv()
 	if err != nil {
 		return nil, fmt.Errorf("configure AuthGuard access-context resolver: %w", err)
 	}
-	adapter.filter = guardauthz.NewAuthguardAuthzClient(resolver).ForAccessFilter()
+	if _, err := client.ForApplication(applicationID); err != nil {
+		_ = client.Close()
+		return nil, fmt.Errorf("configure AuthGuard gateway token verifier: %w", err)
+	}
+	adapter.filter = client.ForAccessFilter()
+	adapter.partition = partition
 	adapter.mapping = guardmodel.ResourceSQLMapping{
-		Partition: guardmodel.ConstSegment(partition),
-		Service:   guardmodel.ConstSegment(service),
-		Region:    guardmodel.ConstSegment(region),
-		Tenant:    guardmodel.ConstSegment(tenant),
+		Service: guardmodel.ConstSegment(service),
+		Region:  guardmodel.ConstSegment(region),
+		Tenant:  guardmodel.ConstSegment(tenant),
 		Path: []guardmodel.PathMap{
-			guardmodel.LiteralPath("namespace"),
+			guardmodel.LiteralPath("api"),
+			guardmodel.LiteralPath("v1"),
 			guardmodel.ColumnPath(`"namespace_id"`),
 		},
 	}
@@ -93,22 +103,52 @@ func (a *Adapter) Middleware(next http.Handler) http.Handler {
 			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 			return
 		}
-		scope, err := guardaccess.CurrentScopeForAction(resolved, action, a.mapping)
-		if err != nil {
-			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
-			return
-		}
-		resolved = storage.WithFlowgentSqlScope(resolved, storage.NewFlowgentSqlScope(scope))
 		requestAccess, _ := guardaccess.RequestAccess(resolved)
 		requestResource, err := guardutil.ParseURNPattern(requestAccess.ResourceURN)
-		if err != nil || len(requestResource.Path) < 2 || requestResource.Path[0] != "namespace" {
+		if err != nil || requestResource.Partition != a.partition ||
+			requestResource.Service != a.mapping.Service.Value ||
+			len(requestResource.Path) < len(a.mapping.Path) ||
+			requestResource.Path[0] != "api" || requestResource.Path[1] != "v1" ||
+			"/"+strings.Join(requestResource.Path, "/") != r.URL.EscapedPath() ||
+			(requestAccess.Action != action && !strings.HasPrefix(requestAccess.Action, action+".")) {
 			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 			return
 		}
-		resolved = storage.WithFlowgentSqlScopeResolver(resolved, requestResource.Path[2:], func(path storage.FlowgentResourcePath) (guardmodel.SqlScope, error) {
+
+		// Preserve the SDK's signed row restrictions when compiling Flowgent's
+		// route-relative repository mappings.
+		grants := requestAccess.Grants
+		grants.AllowResourceURNs = nil
+		for _, policy := range grants.Policies {
+			allowed, err := guardutil.ParseURNPattern(policy.URN)
+			if err != nil {
+				http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+				return
+			}
+			if policy.Scope != requestAccess.Action || (policy.Method != "" && policy.Method != r.Method) ||
+				allowed.Partition != a.partition || allowed.Service != requestResource.Service ||
+				allowed.ResourceType != requestResource.ResourceType ||
+				!matchesConstraint(policy.RowConstraints, "tenant_id", a.mapping.Tenant.Value) ||
+				!matchesConstraint(policy.RowConstraints, "region", a.mapping.Region.Value) ||
+				!matchesConstraint(policy.RowConstraints, "project_id", "") {
+				continue
+			}
+			grants.AllowResourceURNs = append(grants.AllowResourceURNs, policy.URN)
+		}
+		if len(grants.AllowResourceURNs) == 0 {
+			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+			return
+		}
+		requestAccess.Grants = grants
+
+		// Non-repository handlers still receive the concrete namespace bound
+		// into this request. Row-aware repositories compile their own path.
+		namespaceScope := guardmodel.SqlScope{Where: `"namespace_id" = ?`, Args: []any{requestResource.Path[2]}}
+		resolved = storage.WithFlowgentSqlScope(resolved, storage.NewFlowgentSqlScope(namespaceScope))
+		resolved = storage.WithFlowgentSqlScopeResolver(resolved, requestResource.Path[len(a.mapping.Path):], func(path storage.FlowgentResourcePath) (guardmodel.SqlScope, error) {
 			mapping := a.mapping
 			mapping.Path = append(append([]guardmodel.PathMap(nil), a.mapping.Path...), path...)
-			return guardaccess.ScopeForAction(requestAccess, action, mapping)
+			return guardaccess.ScopeForAction(requestAccess, requestAccess.Action, mapping)
 		})
 		next.ServeHTTP(w, r.WithContext(resolved))
 	})
@@ -149,6 +189,37 @@ func PrincipalIDFromContext(ctx context.Context) string {
 		return internalActor
 	}
 	return requestAccess.PrincipalID
+}
+
+// CheckA2AAccess requires the dedicated namespace-administration resource.
+func CheckA2AAccess(ctx context.Context) error {
+	request, ok := guardaccess.RequestAccess(ctx)
+	if !ok {
+		return fmt.Errorf("A2A requires AuthGuard access context")
+	}
+	resource, err := guardutil.ParseURNPattern(request.ResourceURN)
+	if err != nil || resource.ResourceType != "a2a" {
+		return fmt.Errorf("A2A requires its namespace administration policy")
+	}
+	return nil
+}
+
+// CheckA2ANamespace binds a protected RPC payload to the namespace authorized by the Gateway.
+func CheckA2ANamespace(ctx context.Context, namespace string) error {
+	request, ok := guardaccess.RequestAccess(ctx)
+	if !ok {
+		return nil
+	}
+	resource, err := guardutil.ParseURNPattern(request.ResourceURN)
+	if err != nil || len(resource.Path) != 4 || resource.Path[2] != namespace {
+		return fmt.Errorf("A2A request is outside the authorized namespace")
+	}
+	return nil
+}
+
+func matchesConstraint(constraints map[string]string, key, value string) bool {
+	constraint, exists := constraints[key]
+	return !exists || value != "" && constraint == value
 }
 
 func defaultValue(value, fallback string) string {

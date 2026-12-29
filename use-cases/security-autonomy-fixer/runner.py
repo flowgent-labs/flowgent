@@ -169,7 +169,7 @@ class E2ERunner:
         if context.deployer == "docker":
             print(
                 "Flowgent Web and AuthGuard Gateway: "
-                f"http://127.0.0.1:{config.LOCAL_GATEWAY_PORT}"
+                f"https://localhost:{config.LOCAL_GATEWAY_PORT}"
             )
             print(f"Jaeger: http://127.0.0.1:{config.LOCAL_JAEGER_PORT}")
             return 0

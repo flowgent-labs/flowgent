@@ -6,8 +6,40 @@ from util.kubernetes import E2EKubernetesDeployer
 
 
 class MockGitHubDeployment:
+    TLS_SECRET = "mock-github-tls"
+
     @staticmethod
     def deploy(namespace: str) -> None:
+        hostname = f"mock-github.{namespace}.svc.cluster.local"
+        E2EKubernetesDeployer.apply(
+            {
+                "apiVersion": "cert-manager.io/v1",
+                "kind": "Certificate",
+                "metadata": {
+                    "name": MockGitHubDeployment.TLS_SECRET,
+                    "namespace": namespace,
+                    "labels": {"flowgent.io/e2e-owner": config.RESOURCE_PREFIX},
+                },
+                "spec": {
+                    "secretName": MockGitHubDeployment.TLS_SECRET,
+                    "issuerRef": {"name": "flowgent-edge-ca", "kind": "Issuer"},
+                    "dnsNames": [hostname],
+                    "ipAddresses": ["127.0.0.1"],
+                    "usages": ["server auth"],
+                },
+            }
+        )
+        E2EKubernetesDeployer.command(
+            (
+                "kubectl",
+                "wait",
+                "-n",
+                namespace,
+                "--for=condition=Ready",
+                f"certificate/{MockGitHubDeployment.TLS_SECRET}",
+                "--timeout=120s",
+            )
+        )
         values = {
             "namespace": namespace,
             "name": "mock-github",
@@ -26,7 +58,8 @@ class MockGitHubDeployment:
             ).read_text()
         }
         values["volumes"] = [
-            {"name": "script", "configMap": {"name": "mock-github-script"}}
+            {"name": "script", "configMap": {"name": "mock-github-script"}},
+            {"name": "tls", "secret": {"secretName": MockGitHubDeployment.TLS_SECRET}},
         ]
         values["volumeMounts"] = [
             {
@@ -34,7 +67,8 @@ class MockGitHubDeployment:
                 "mountPath": "/opt/e2e/server.py",
                 "subPath": "server.py",
                 "readOnly": True,
-            }
+            },
+            {"name": "tls", "mountPath": "/etc/mock-github-tls", "readOnly": True},
         ]
         chart = config.USE_CASE_DIR / "deploy/mock-github-service/helm"
         E2EKubernetesDeployer.apply(E2EKubernetesDeployer.helm_template(chart, values))

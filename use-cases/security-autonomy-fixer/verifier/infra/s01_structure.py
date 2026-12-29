@@ -201,14 +201,17 @@ class E2ES01StructureVerifier(BaseVerifier):
 
     def _verify_namespace_contract(self) -> None:
         expected_namespaces = {
-            "e2e-flowgent-system",
-            "e2e-flowgent-authguard-system",
-            "e2e-flowgent-mock-github",
-            "e2e-flowgent-mock-notification",
-            "e2e-flowgent-mock-llm",
-            "e2e-flowgent-storage-system",
-            "e2e-flowgent-sonarqube-system",
-            "e2e-flowgent-workload-security-fixer",
+            f"{config.RESOURCE_PREFIX}-{suffix}"
+            for suffix in (
+                "system",
+                "authguard-system",
+                "mock-github",
+                "mock-notification",
+                "mock-llm",
+                "storage-system",
+                "sonarqube-system",
+                f"workload-{config.NAMESPACE_ID}",
+            )
         }
         if set(config.K8S_MANAGED_NAMESPACES) != expected_namespaces:
             raise AssertionError(
@@ -286,7 +289,7 @@ class E2ES01StructureVerifier(BaseVerifier):
             encoding="utf-8"
         )
         if (
-            "LOCAL_GATEWAY_PORT" not in browser
+            "AUTHN_ISSUER" not in browser
             or "/auth/login?return_to=" not in browser
         ):
             raise AssertionError(
@@ -348,9 +351,9 @@ class E2ES01StructureVerifier(BaseVerifier):
             raise AssertionError(
                 "AuthGuard's protected Flowgent route must be scoped to /api/"
             )
-        if "web.apiUpstream=http://{release}-apiserver:9999" not in deployer:
+        if "https://%s-apiserver.%s.svc:%v" not in chart:
             raise AssertionError(
-                "Web must proxy API calls to the protected external listener"
+                "Web must proxy API calls over TLS to the protected external listener"
             )
         if "web.apiUpstream=http://{release}-apiserver:9990" in deployer:
             raise AssertionError(
@@ -363,7 +366,7 @@ class E2ES01StructureVerifier(BaseVerifier):
         compose = (E2E_DIR / "deploy/flowgent/docker-compose.yaml").read_text(
             encoding="utf-8"
         )
-        if "FLOWGENT_API_UPSTREAM: http://flowgent:9999" not in compose:
+        if "FLOWGENT_API_UPSTREAM: https://flowgent:9999" not in compose:
             raise AssertionError(
                 "Docker Web must proxy API calls to the protected external listener"
             )

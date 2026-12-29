@@ -22,7 +22,7 @@ import {
   useAccessNavigation,
   useAuthGuardPreferences,
 } from './authguard-access'
-import { defaultAuthGuardUiContext } from './authguard-context'
+import { signOutAuthGuard } from './authguard-session'
 import { useAppStore } from './store'
 import { namespaceSettingsPath } from './paths'
 
@@ -51,6 +51,7 @@ export function AppShell() {
   const { t } = useTranslation()
   const [mobileOpen, setMobileOpen] = useState(false)
   const access = useAccessNavigation()
+  const authGuardEnabled = useAppStore((state) => state.authGuardEnabled)
   return (
     <div className={`app-shell${access.active ? ' app-shell--access' : ''}`}>
       {!access.active && (
@@ -82,9 +83,11 @@ export function AppShell() {
                 <span>{t(label)}</span>
               </NavLink>
             ))}
-            <button type="button" onClick={access.enter}>
-              {t('nav.accessManagement')}
-            </button>
+            {authGuardEnabled && (
+              <button type="button" onClick={access.enter}>
+                {t('nav.accessManagement')}
+              </button>
+            )}
           </nav>
         </aside>
       )}
@@ -111,6 +114,7 @@ function AccountMenu() {
   const buttonRef = useRef<HTMLButtonElement>(null)
   const namespace = useAppStore((state) => state.namespace)
   const authGuard = useAppStore((state) => state.authGuard)
+  const authGuardEnabled = useAppStore((state) => state.authGuardEnabled)
   const displayName = authGuard.displayName || t('header.signedInUser')
   const secondary = authGuard.applicationName || t('app.name')
   const initials = displayName
@@ -169,27 +173,44 @@ function AccountMenu() {
                 <span>{secondary}</span>
               </div>
             </div>
-            <AuthGuardBoundary>
-              <Suspense fallback={null}>
-                <AuthGuardMenus.language {...preferences} />
-              </Suspense>
-            </AuthGuardBoundary>
-            <AuthGuardBoundary>
-              <Suspense fallback={null}>
-                <AuthGuardMenus.theme {...preferences} />
-              </Suspense>
-            </AuthGuardBoundary>
-            <AuthGuardBoundary>
-              <Suspense fallback={null}>
-                <AuthGuardMenus.access
-                  {...preferences}
-                  authguard_on_access_management={() => {
-                    setOpen(false)
-                    access.enter()
-                  }}
-                />
-              </Suspense>
-            </AuthGuardBoundary>
+            {authGuardEnabled ? (
+              <>
+                <AuthGuardBoundary>
+                  <Suspense fallback={null}>
+                    <AuthGuardMenus.language {...preferences} />
+                  </Suspense>
+                </AuthGuardBoundary>
+                <AuthGuardBoundary>
+                  <Suspense fallback={null}>
+                    <AuthGuardMenus.theme {...preferences} />
+                  </Suspense>
+                </AuthGuardBoundary>
+                <AuthGuardBoundary>
+                  <Suspense fallback={null}>
+                    <AuthGuardMenus.access
+                      {...preferences}
+                      authguard_on_access_management={() => {
+                        setOpen(false)
+                        access.enter()
+                      }}
+                    />
+                  </Suspense>
+                </AuthGuardBoundary>
+                <AuthGuardBoundary>
+                  <Suspense fallback={null}>
+                    <AuthGuardMenus.profile
+                      {...preferences}
+                      authguard_on_profile={() => {
+                        setOpen(false)
+                        access.profile()
+                      }}
+                    />
+                  </Suspense>
+                </AuthGuardBoundary>
+              </>
+            ) : (
+              <WorkspacePreferences />
+            )}
             <div className="account-menu__links">
               <NavLink
                 role="menuitem"
@@ -199,32 +220,73 @@ function AccountMenu() {
                 <Settings size={16} />
                 {t('header.settings')}
               </NavLink>
-              <button
-                type="button"
-                role="menuitem"
-                disabled={signingOut}
-                onClick={() => {
-                  setSigningOut(true)
-                  setSignOutError(false)
-                  void fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' })
-                    .then((response) => {
-                      if (!response.ok) throw new Error('Sign-out failed')
-                      useAppStore.getState().setAuthGuard(defaultAuthGuardUiContext)
-                      window.location.assign('/auth/login?return_to=%2Fdashboard')
-                    })
-                    .catch(() => setSignOutError(true))
-                    .finally(() => setSigningOut(false))
-                }}
-              >
-                <LogOut size={16} />
-                {t('header.signOut', { defaultValue: 'Sign out' })}
-              </button>
-              {signOutError && <p role="alert">Sign-out failed. Please retry.</p>}
+              {authGuardEnabled && (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={signingOut}
+                    onClick={() => {
+                      setSigningOut(true)
+                      setSignOutError(false)
+                      void signOutAuthGuard()
+                        .catch(() => setSignOutError(true))
+                        .finally(() => setSigningOut(false))
+                    }}
+                  >
+                    <LogOut size={16} />
+                    {t('header.signOut', { defaultValue: 'Sign out' })}
+                  </button>
+                  {signOutError && <p role="alert">Sign-out failed. Please retry.</p>}
+                </>
+              )}
             </div>
           </div>
         )}
       </div>
     </>
+  )
+}
+
+function WorkspacePreferences() {
+  const { theme, locale, setTheme, setLocale } = useAppStore()
+  return (
+    <div className="account-menu__links">
+      <div role="group" aria-label="Language">
+        {(
+          [
+            ['en', 'EN'],
+            ['zh', '中'],
+            ['zh-TW', '繁'],
+            ['ja', '日語'],
+            ['ko', '한글'],
+            ['de', 'DE'],
+            ['fr', 'FR'],
+          ] as const
+        ).map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            aria-pressed={locale === value}
+            onClick={() => setLocale(value)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <div role="group" aria-label="Theme">
+        {(['light', 'dark', 'system'] as const).map((value) => (
+          <button
+            key={value}
+            type="button"
+            aria-pressed={theme === value}
+            onClick={() => setTheme(value)}
+          >
+            {value}
+          </button>
+        ))}
+      </div>
+    </div>
   )
 }
 

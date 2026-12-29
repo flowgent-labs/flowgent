@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -62,10 +63,15 @@ func NewHTTPServer(cfg *config.FlowgentConfig, taskStore a2asrv.TaskStore) (*htt
 
 	handler := a2asrv.NewHandler(executor, a2asrv.WithTaskStore(taskStore))
 
+	rpcPath := "/"
+	if cfg.AuthGuardAdapter.Enabled {
+		rpcPath = fmt.Sprintf("/api/v1/%s/a2a", cfg.Runtime.Namespace.DefaultNamespace)
+	}
+
 	card := &a2a.AgentCard{
 		Name:               cfg.ServiceName + "-admin",
 		Description:        "Flowgent Admin Agent — AgentGraph CRUD and GraphRun lifecycle control",
-		URL:                fmt.Sprintf("http://%s:%d", cfg.A2A.Host, cfg.A2A.Port),
+		URL:                fmt.Sprintf("http://%s:%d%s", cfg.A2A.Host, cfg.A2A.Port, strings.TrimSuffix(rpcPath, "/")),
 		Version:            "dev",
 		ProtocolVersion:    string(a2a.Version),
 		PreferredTransport: a2a.TransportProtocolJSONRPC,
@@ -98,7 +104,18 @@ func NewHTTPServer(cfg *config.FlowgentConfig, taskStore a2asrv.TaskStore) (*htt
 	if err != nil {
 		return nil, fmt.Errorf("AuthGuard adapter: %w", err)
 	}
-	mux.Handle("/", adapter.Middleware(a2asrv.NewJSONRPCHandler(handler)))
+	jsonRPC := a2asrv.NewJSONRPCHandler(handler)
+	var rpc http.Handler = jsonRPC
+	if cfg.AuthGuardAdapter.Enabled {
+		rpc = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := authz.CheckA2AAccess(r.Context()); err != nil {
+				http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+				return
+			}
+			jsonRPC.ServeHTTP(w, r)
+		})
+	}
+	mux.Handle(rpcPath, adapter.Middleware(rpc))
 
 	readTO, _ := time.ParseDuration(cfg.Server.ReadTimeout)
 	if readTO == 0 {
@@ -178,6 +195,10 @@ func (h *adminAgentHandler) Execute(ctx context.Context, reqCtx *a2asrv.RequestC
 	req := parseAdminRequest(reqCtx.Message)
 	if req.Namespace == "" {
 		req.Namespace = "default"
+	}
+
+	if err := authz.CheckA2ANamespace(ctx, req.Namespace); err != nil {
+		return err
 	}
 
 	if reqCtx.StoredTask == nil {

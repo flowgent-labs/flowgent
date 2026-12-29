@@ -15,8 +15,7 @@ keywords:
 maintainers:
   - name: Flowgent Team
 dependencies:
-  - name: authguard-charts
-    alias: authguard-middleware
-    version: 2.3.7
-    repository: oci://ghcr.io/wl4g
-    condition: authguard-middleware.enabled
+  - name: authguard
+    version: "0.1.0"
+    repository: file://../authguard-server
+    condition: authguard.server.enabled

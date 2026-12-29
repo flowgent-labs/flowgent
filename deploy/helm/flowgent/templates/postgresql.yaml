@@ -75,7 +75,7 @@ spec:
             - -c
             - pg_isready -h 127.0.0.1 -U $POSTGRES_USER -d $POSTGRES_DB
           periodSeconds: 3
-          timeoutSeconds: 2
+          timeoutSeconds: {{ max 2 (int .Values.postgresql.probeTimeoutSeconds) }}
           failureThreshold: 100
         readinessProbe:
           exec:
@@ -85,6 +85,7 @@ spec:
             - pg_isready -h 127.0.0.1 -U $POSTGRES_USER -d $POSTGRES_DB
           initialDelaySeconds: 5
           periodSeconds: 3
+          timeoutSeconds: {{ .Values.postgresql.probeTimeoutSeconds }}
         livenessProbe:
           exec:
             command:
@@ -93,6 +94,7 @@ spec:
             - pg_isready -h 127.0.0.1 -U $POSTGRES_USER -d $POSTGRES_DB
           initialDelaySeconds: 20
           periodSeconds: 10
+          timeoutSeconds: {{ .Values.postgresql.probeTimeoutSeconds }}
         resources:
           requests:
             cpu: 50m

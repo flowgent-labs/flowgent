@@ -59,7 +59,7 @@ export class HttpAgentGraphRepository implements AgentGraphRepository {
   constructor(private readonly api: ApiClient) {}
 
   list(namespace: string, signal?: AbortSignal): Promise<AgentGraph[]> {
-    return this.api.request<AgentGraph[]>(namespacePath(namespace, 'agent-graphs'), {
+    return this.api.request<AgentGraph[]>(namespacePath(namespace, 'graphs'), {
       signal,
     })
   }

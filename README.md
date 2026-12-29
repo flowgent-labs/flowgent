@@ -242,30 +242,20 @@ separate deployment charts or images for them.
 
 ### AuthGuard topology
 
-Flowgent's AuthGuard dependency is intentionally opt-in. It supports the same
-separation between business application lifecycle and security middleware as
-AuthGuard's reference deployment:
+Flowgent uses the AuthGuard 6.2.0 Chart and Go SDK. The two Helm gates select
+how IAM is deployed and whether Flowgent consumes it.
 
-| Scenario | `authguard-middleware.enabled` | `adapter.enabled` | Result |
+| Mode | `authguard.server.enabled` | `authguard.integration.enabled` | Values |
 |---|---:|---:|---|
-| Local or unprotected development | off | off | No AuthGuard runtime dependency; repositories use the no-op `FlowgentSqlScope`. |
-| Production with separately managed AuthGuard | off | on | Flowgent consumes a shared signed-context secret but cannot create, upgrade, or delete AuthGuard. |
-| Isolated integration E2E | on | on | One release deploys Flowgent, AuthGuard AuthN/AuthZ/Web, Envoy, and the adapter together. |
+| Standalone | false | false | Chart defaults |
+| Bundled IAM | true | true | [Bundled values](deploy/helm/flowgent/values-bundled-iam.yaml) |
+| Shared IAM | false | true | [Shared values](deploy/helm/flowgent/values-shared-iam.yaml) |
 
-For the production topology, deploy AuthGuard independently with
-`application.enabled=false` on the middleware release, then enable only the
-application chart's adapter and point it to the shared context-key Secret. Both
-systems must use the same key. Public API traffic must enter through the
-AuthGuard-managed Envoy Gateway; Flowgent's internal `:9990` control-plane
-listener must never be exposed on that Gateway.
-
-The adapter verifies each signed context for the requested HTTP action and maps
-the matching resource grant to `FlowgentSqlScope`, which embeds AuthGuard's
-official `model.SqlScope`. Repository reads, updates, and deletes apply that
-predicate; creates and upserts validate the candidate resource in their query or
-transaction. See the [integration boundary](docs/architecture/authguard-integration.md)
-and the [chart values](deploy/helm/flowgent/values.yaml) for the complete
-contract.
+IAM modes use HTTPS at the Gateway and the business backends. Flowgent verifies
+AuthGuard's Application audience and signed request scope before applying the
+SDK's parameterized scope to repository operations. See the
+[integration guide](docs/architecture/authguard-integration.md) for keys, issuer
+registration, and route policy.
 
 ## Administration and Integration
 

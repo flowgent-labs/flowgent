@@ -95,7 +95,7 @@ func (c *FlowgentClient) GetAgent(ctx context.Context, namespace, name string) (
 // ─── AgentGraph CRUD ──────────────────────────────────────────────
 
 func (c *FlowgentClient) ListAgentGraphs(ctx context.Context, namespace string) ([]entities.AgentGraph, error) {
-	resp, err := c.do(ctx, "GET", "/api/v1/"+namespace+"/agent-graphs", nil)
+	resp, err := c.do(ctx, "GET", "/api/v1/"+namespace+"/graphs", nil)
 	if err != nil {
 		return nil, fmt.Errorf("ListAgentGraphs: %w", err)
 	}

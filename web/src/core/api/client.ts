@@ -1,3 +1,5 @@
+import { useAppStore } from '../../app/store'
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -21,14 +23,21 @@ export class ApiClient {
 
   async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const isFormData = typeof FormData !== 'undefined' && init.body instanceof FormData
+    const url = new URL(`${this.baseUrl}${path}`, window.location.origin)
+    const headers = new Headers(init.headers)
+    if (!headers.has('Accept')) headers.set('Accept', 'application/json')
+    if (init.body && !isFormData && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json')
+    }
+    const accessToken = useAppStore.getState().authGuardAccessToken
+    const useAccessToken =
+      accessToken && url.origin === window.location.origin && url.pathname.startsWith('/api/')
+    if (useAccessToken) headers.set('Authorization', `Bearer ${accessToken}`)
     const response = await fetch(`${this.baseUrl}${path}`, {
       ...init,
       credentials: init.credentials ?? 'same-origin',
-      headers: {
-        Accept: 'application/json',
-        ...(init.body && !isFormData ? { 'Content-Type': 'application/json' } : {}),
-        ...init.headers,
-      },
+      headers,
+      ...(useAccessToken ? { redirect: 'error' } : {}),
     })
     if (!response.ok) {
       const body = await response.text()

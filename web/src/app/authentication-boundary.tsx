@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { ErrorState, LoadingState } from '../shared/components/ui'
 import { loadAuthGuardUiContext } from './authguard-context'
 import { applyRuntimeConfig, type RuntimeConfigRequest } from './runtime-config'
+import { startSharedSession } from './authguard-session'
 import { useAppStore } from './store'
 
 type SessionRequest = RuntimeConfigRequest
@@ -34,6 +35,17 @@ export function AuthenticationBoundary({
     let active = true
     void (async () => {
       try {
+        const config = await applyRuntimeConfig(request)
+        if (!active) return
+        if (!config.authguardEnabled) {
+          setAuthenticated(true)
+          return
+        }
+        if (config.authguardIssuer !== window.location.origin) {
+          await startSharedSession(config.authguardIssuer, config.authguardApplicationId)
+          if (active) setAuthenticated(true)
+          return
+        }
         const response = await request('/auth/session', {
           cache: 'no-store',
           credentials: 'same-origin',
@@ -42,7 +54,6 @@ export function AuthenticationBoundary({
         if (!active) return
         if (response.ok) {
           const authGuard = await loadAuthGuardUiContext(response, request)
-          await applyRuntimeConfig(request)
           if (active) {
             useAppStore.getState().setAuthGuard(authGuard)
             setAuthenticated(true)

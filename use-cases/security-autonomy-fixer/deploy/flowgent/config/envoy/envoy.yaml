@@ -95,7 +95,7 @@ static_resources:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
                       providers:
                         authguard:
-                          issuer: http://localhost:18089
+                          issuer: https://localhost:18089
                           audiences: [flowgent]
                           from_headers:
                             - name: authorization
@@ -104,7 +104,7 @@ static_resources:
                           forward: true
                           remote_jwks:
                             http_uri:
-                              uri: http://authguard-authn:8082/auth/oidc/jwks
+                              uri: https://authguard-authn:8082/auth/oidc/jwks
                               cluster: authn
                               timeout: 2s
                             cache_duration: 300s

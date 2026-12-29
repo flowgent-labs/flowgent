@@ -1,6 +1,10 @@
 {{- if .Values.application.enabled }}
 {{- if .Values.web.enabled }}
-{{- $apiUpstream := .Values.web.apiUpstream | default (printf "http://%s-apiserver:%v" (include "flowgent.fullname" .) .Values.apiserver.service.restPort) -}}
+{{- $apiUpstream := printf "http://%s-apiserver:%v" (include "flowgent.fullname" .) .Values.apiserver.service.restPort -}}
+{{- if .Values.authguard.integration.enabled }}
+{{- $apiUpstream = printf "https://%s-apiserver.%s.svc:%v" (include "flowgent.fullname" .) .Release.Namespace .Values.apiserver.service.restPort -}}
+{{- end }}
+{{- $apiUpstream = .Values.web.apiUpstream | default $apiUpstream -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -27,11 +31,33 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.web.service.targetPort }}
+            {{- if .Values.authguard.integration.enabled }}
+            - name: https
+              containerPort: 8443
+            {{- end }}
           env:
+            - name: FLOWGENT_AUTHGUARD_ENABLED
+              value: {{ .Values.authguard.integration.enabled | quote }}
+            - name: FLOWGENT_AUTHGUARD_ISSUER
+              value: {{ .Values.authguard.integration.issuer | quote }}
+            - name: FLOWGENT_AUTHGUARD_APPLICATION_ID
+              value: {{ .Values.authguard.integration.applicationId | quote }}
             - name: FLOWGENT_API_UPSTREAM
               value: {{ $apiUpstream | quote }}
             - name: FLOWGENT_DEFAULT_NAMESPACE
               value: {{ .Values.runtime.namespace.defaultNamespace | default "default" | quote }}
+          {{- if .Values.authguard.integration.enabled }}
+          volumeMounts:
+            - name: edge-tls
+              mountPath: /etc/flowgent-edge
+              readOnly: true
+            - name: edge-api-ca
+              mountPath: /etc/flowgent-api-ca
+              readOnly: true
+            - name: edge-nginx
+              mountPath: /etc/nginx/flowgent-tls
+              readOnly: true
+          {{- end }}
           resources:
             {{- toYaml .Values.web.resources | nindent 12 }}
           readinessProbe:
@@ -46,6 +72,21 @@ spec:
               port: http
             initialDelaySeconds: 10
             periodSeconds: 30
+      {{- if .Values.authguard.integration.enabled }}
+      volumes:
+        - name: edge-tls
+          secret:
+            secretName: {{ include "flowgent.fullname" . }}-web-tls
+        - name: edge-api-ca
+          secret:
+            secretName: {{ include "flowgent.fullname" . }}-apiserver-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: edge-nginx
+          configMap:
+            name: {{ include "flowgent.fullname" . }}-web-tls
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -62,11 +103,11 @@ spec:
   ports:
     - name: http
       port: {{ .Values.web.service.port }}
-      targetPort: http
+      targetPort: {{ ternary "https" "http" .Values.authguard.integration.enabled }}
 {{- if and (eq (.Values.web.service.type | default "ClusterIP") "NodePort") .Values.web.service.nodePort }}
       nodePort: {{ .Values.web.service.nodePort }}
 {{- end }}
-{{- if .Values.web.route.enabled }}
+{{- if or .Values.authguard.integration.enabled .Values.web.route.enabled }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -76,12 +117,16 @@ metadata:
     {{- include "flowgent.labels" . | nindent 4 }}
 spec:
   parentRefs:
+    {{- if .Values.authguard.integration.enabled }}
+    {{- include "flowgent.authguardRouteParent" . | nindent 4 }}
+    {{- else }}
     - name: {{ required "web.route.gatewayName is required" .Values.web.route.gatewayName }}
       {{- with .Values.web.route.gatewayNamespace }}
       namespace: {{ . | quote }}
       {{- end }}
       sectionName: {{ .Values.web.route.sectionName }}
-  {{- with .Values.web.route.hostnames }}
+    {{- end }}
+  {{- with ternary .Values.authguard.integration.hostnames .Values.web.route.hostnames .Values.authguard.integration.enabled }}
   hostnames:
     {{- toYaml . | nindent 4 }}
   {{- end }}

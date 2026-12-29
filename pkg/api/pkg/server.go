@@ -1,11 +1,24 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 
 	"github.com/flowgent-labs/flowgent/api/pkg/handler"
 	"github.com/flowgent-labs/flowgent/api/pkg/swagger"
+	"github.com/flowgent-labs/flowgent/config/pkg/config"
 )
+
+// ListenAndServeREST starts the external REST listener using its configured TLS identity.
+func ListenAndServeREST(server *http.Server, cfg config.ServerConfig) error {
+	if cfg.TLSCertFile == "" && cfg.TLSKeyFile == "" {
+		return server.ListenAndServe()
+	}
+	if cfg.TLSCertFile == "" || cfg.TLSKeyFile == "" {
+		return fmt.Errorf("server.tls_cert_file and server.tls_key_file must be configured together")
+	}
+	return server.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+}
 
 // RegisterRESTRoutes returns a ServeMux with all REST API routes.
 // Namespace-scoped paths use {namespace} for multi-namespace isolation.
@@ -51,7 +64,7 @@ func RegisterRESTRoutes(
 	mux.HandleFunc("POST /api/v1/{namespace}/skill-definitions/{name}/scripts", skillDef.UploadScript)
 
 	// ── AgentGraphs (namespace-scoped) ─────────────────────────
-	mux.HandleFunc("GET /api/v1/{namespace}/agent-graphs", graphDef.List)
+	mux.HandleFunc("GET /api/v1/{namespace}/graphs", graphDef.List)
 	mux.HandleFunc("GET /api/v1/{namespace}/agent-graphs/watch", graphDef.Watch)
 	mux.HandleFunc("POST /api/v1/{namespace}/agent-graphs", graphDef.Create)
 	mux.HandleFunc("GET /api/v1/{namespace}/agent-graphs/{id}", graphDef.Get)

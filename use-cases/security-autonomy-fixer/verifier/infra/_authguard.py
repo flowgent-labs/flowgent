@@ -7,9 +7,11 @@ import hashlib
 import json
 import os
 import secrets
+import ssl
 import subprocess
 import time
 from urllib import error, parse, request
+from contextlib import contextmanager
 from http.cookies import SimpleCookie
 import uuid
 
@@ -28,12 +30,20 @@ from verifier.infra._kubernetes import (
 )
 
 LDAP_IMAGE = E2EImagesDefinitions.get("ldap")
-AUTH_SECRET = "authguard-secrets"
+AUTH_SECRET = "authguard-e2e-material"
+AUTHN_SECRET = "authguard-authn-secrets"
+AUTHZ_SECRET = "authguard-authz-secrets"
+POLICY_API_KEY = "AG_AUTHZ_API_KEY"
+GATEWAY_PUBLIC_KEY = "AUTHGUARD_TOKEN_PUBLIC_KEY_BASE64"
+SCOPE_HMAC_KEY = "AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY"
+TLS_TUNNELS: dict[int, ssl.SSLContext] = {}
 ADAPTER_SECRET = "authguard-adapter"
 ACCEPTANCE_SECRET = "acceptance-credentials"
 AUTHGUARD_NAME = "authguard"
 ACCEPTANCE_USERNAME = "flowgent-admin"
 ACCEPTANCE_DISPLAY_NAME = "Flowgent Acceptance Administrator"
+ROW_READER_USERNAME = "flowgent-row-reader"
+ROW_SCOPE_GRAPH = "authguard-row-scope-proof"
 LDAP_NAME = "ldap"
 MOCK_GITHUB_NAME = "mock-github"
 GATEWAY_NAME = "flowgent-gateway"
@@ -62,14 +72,13 @@ for host_variable, host_value in (
     if not host_value or "://" in host_value or "/" in host_value:
         raise ValueError(f"{host_variable} must be a DNS host without scheme or path")
 APPLICATION_DISPLAY_NAME = "Flowgent Security Autonomy Fixer"
-AUTHN_ISSUER = f"http://{BROWSER_HOST}:{config.LOCAL_GATEWAY_PORT}"
+AUTHN_ISSUER = f"https://{BROWSER_HOST}:{config.LOCAL_GATEWAY_PORT}"
 AUDIENCE = "flowgent"
 DEFAULT_AUTHGUARD_DATABASE = "flowgent"
 AUTHGUARD_SCHEMA = "e2e_flowgent_authguard"
 AUTHGUARD_REDIS_NAME = "authguard-redis"
 GITHUB_CLIENT_ID = "e2e-flowgent-github"
 GITHUB_CLIENT_SECRET = "e2e-flowgent-github-secret"
-LDAP_ISSUER = f"urn:authguard:{config.RESOURCE_PREFIX}:ldap:example-corp"
 MOCK_GITHUB_SCRIPT = (
     config.USE_CASE_DIR / "deploy" / "mock-github-service" / "source" / "server.py"
 )
@@ -152,18 +161,6 @@ class AuthGuardRuntime:
         )
 
     @staticmethod
-    def _existing_secret_keys(namespace: str) -> set[str]:
-        result = subprocess.run(
-            ["kubectl", "get", "secret", AUTH_SECRET, "-n", namespace, "-o", "json"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        if result.returncode != 0:
-            return set()
-        return set(json.loads(result.stdout).get("data", {}))
-
-    @staticmethod
     def _existing_secret_data(namespace: str, name: str) -> dict[str, str]:
         result = subprocess.run(
             ["kubectl", "get", "secret", name, "-n", namespace, "-o", "json"],
@@ -227,7 +224,7 @@ class AuthGuardRuntime:
         return username, password
 
     @staticmethod
-    def _ldap_config(bind_password: str) -> str:
+    def _ldap_config(bind_password: str, acceptance: tuple[str, str] | None = None) -> str:
         password_hash = hashlib.sha256(bind_password.encode()).hexdigest()
         directory = yaml.safe_load(
             (
@@ -235,6 +232,9 @@ class AuthGuardRuntime:
             ).read_text()
         )
         users = directory["users"]
+        users.append([ROW_READER_USERNAME, "Flowgent Row Reader", 1902, 5500, "Security Test"])
+        if acceptance:
+            users.append([acceptance[0], ACCEPTANCE_DISPLAY_NAME, 1901, 5501, "Global Security"])
         blocks = [
             '[ldap]\n  enabled = true\n  listen = "0.0.0.0:389"',
             "[ldaps]\n  enabled = false",
@@ -242,6 +242,7 @@ class AuthGuardRuntime:
             '[backend]\n  datastore = "config"\n  baseDN = "dc=example,dc=org"\n  nameformat = "cn"\n  groupformat = "ou"',
         ]
         for name, display, uid, gid, department in users:
+            digest = hashlib.sha256(acceptance[1].encode()).hexdigest() if acceptance and name == acceptance[0] else password_hash
             blocks.append(
                 "\n".join(
                     [
@@ -252,7 +253,7 @@ class AuthGuardRuntime:
                         f'  mail = "{name}@example-corp.example"',
                         f"  uidnumber = {uid}",
                         f"  primarygroup = {gid}",
-                        f'  passsha256 = "{password_hash}"',
+                        f'  passsha256 = "{digest}"',
                         f"  othergroups = [{gid}]",
                         "  [[users.customattributes]]",
                         f'    displayName = ["{display}"]',
@@ -275,41 +276,27 @@ class AuthGuardRuntime:
         return "\n\n".join(blocks) + "\n"
 
     @staticmethod
-    def _ensure_secret(namespace: str) -> tuple[str, str]:
-        required = {
-            "AUTHGUARD_GITHUB_CLIENT_SECRET",
-            "AUTHGUARD_LDAP_BIND_PASSWORD",
-            "AUTHGUARD__STORAGE__POSTGRES__PASSWORD",
-            "AUTHGUARD__CACHE__REDIS__PASSWORD",
-            "AUTHGUARD__AUTHZ__API__TOKEN",
-            "AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY",
-            "AUTHGUARD_AUTHN_SESSION_PRIVATE_KEY",
-            "AUTHGUARD_AUTHN_SESSION_JWKS",
-        }
-        if required.issubset(AuthGuardRuntime._existing_secret_keys(namespace)):
-            print(f"  Reusing isolated AuthGuard Secret: {namespace}/{AUTH_SECRET}")
-            return AUTH_SECRET, ""
-        private_key, jwks = AuthGuardRuntime._session_key_and_jwks()
-        bind_password = secrets.token_urlsafe(36)
-        access_context_hmac_key = secrets.token_urlsafe(48)
-        data = {
-            "AUTHGUARD_GITHUB_CLIENT_SECRET": GITHUB_CLIENT_SECRET,
-            "AUTHGUARD_LDAP_BIND_PASSWORD": bind_password,
-            "AUTHGUARD__STORAGE__POSTGRES__PASSWORD": os.getenv(
-                "FLOWGENT_PG_PASSWORD", "test"
-            ),
-            "AUTHGUARD__CACHE__REDIS__PASSWORD": secrets.token_urlsafe(36),
-            "AUTHGUARD__AUTHZ__API__TOKEN": secrets.token_urlsafe(48),
-            "AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY": access_context_hmac_key,
-            "AUTHGUARD_AUTHN_SESSION_PRIVATE_KEY": private_key,
-            "AUTHGUARD_AUTHN_SESSION_JWKS": jwks,
-        }
+    def _role_payload(values: dict[str, str]) -> str:
+        return "".join(f"{key}={value}\n" for key, value in values.items())
+
+    @staticmethod
+    def _encoded_public(private_key: str) -> str:
+        key = serialization.load_pem_private_key(private_key.encode(), password=None)
+        return base64.b64encode(
+            key.public_key().public_bytes(
+                serialization.Encoding.PEM,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        ).decode()
+
+    @staticmethod
+    def _persist_secret(namespace: str, name: str, data: dict[str, str]) -> None:
         AuthGuardRuntime._apply(
             {
                 "apiVersion": "v1",
                 "kind": "Secret",
                 "metadata": {
-                    "name": AUTH_SECRET,
+                    "name": name,
                     "namespace": namespace,
                     "labels": {"flowgent.io/e2e-owner": config.RESOURCE_PREFIX},
                 },
@@ -317,7 +304,89 @@ class AuthGuardRuntime:
                 "stringData": data,
             }
         )
-        print(f"  AuthGuard Secret ready: {namespace}/{AUTH_SECRET} (values redacted)")
+
+    @staticmethod
+    def _ensure_secret(
+        namespace: str, pg_password: str, github_ca: str
+    ) -> tuple[str, str]:
+        material = AuthGuardRuntime._existing_secret_data(namespace, AUTH_SECRET)
+        bind_password = material.get("AG_LDAP_BIND_PASSWORD") or secrets.token_urlsafe(
+            36
+        )
+        hmac_key = material.get(SCOPE_HMAC_KEY) or secrets.token_urlsafe(48)
+        api_key = material.get(POLICY_API_KEY) or secrets.token_urlsafe(48)
+        redis_password = material.get("redis-password") or secrets.token_urlsafe(36)
+        authn = AuthGuardRuntime._existing_secret_data(namespace, AUTHN_SECRET)
+        authz = AuthGuardRuntime._existing_secret_data(namespace, AUTHZ_SECRET)
+
+        def current(bundle, key):
+            return dict(
+                line.split("=", 1)
+                for line in bundle.get("env", "").splitlines()
+                if "=" in line
+            ).get(key)
+
+        private_b64 = current(authn, "AG_AUTHN_CANONICAL_TOKEN_PRIVATE_KEY_BASE64")
+        jwks = material.get("canonical-jwks")
+        if not private_b64 or not jwks:
+            private_key, jwks = AuthGuardRuntime._session_key_and_jwks()
+            private_b64 = base64.b64encode(private_key.encode()).decode()
+        canonical_public = AuthGuardRuntime._encoded_public(
+            base64.b64decode(private_b64).decode()
+        )
+        resign_b64 = current(authz, "AG_AUTHN_RESIGN_PRIVATE_KEY_BASE64")
+        if not resign_b64:
+            resign_key, _ = AuthGuardRuntime._session_key_and_jwks()
+            resign_b64 = base64.b64encode(resign_key.encode()).decode()
+        resign_public = AuthGuardRuntime._encoded_public(
+            base64.b64decode(resign_b64).decode()
+        )
+        common = {"AUTHGUARD__STORAGE__POSTGRES__PASSWORD": pg_password}
+        AuthGuardRuntime._persist_secret(
+            namespace,
+            AUTHN_SECRET,
+            {
+                "env": AuthGuardRuntime._role_payload(
+                    common
+                    | {
+                        "AG_AUTHN_CANONICAL_TOKEN_PRIVATE_KEY_BASE64": private_b64,
+                        "AG_AUTHN_OAUTH2_GITHUB_SECRET": GITHUB_CLIENT_SECRET,
+                        "AG_AUTHN_OAUTH2_GITHUB_TLS_CA": base64.b64encode(
+                            github_ca.encode()
+                        ).decode(),
+                        "AG_AUTHN_LDAP_BIND_PASSWORD": bind_password,
+                    }
+                )
+            },
+        )
+        AuthGuardRuntime._persist_secret(
+            namespace,
+            AUTHZ_SECRET,
+            {
+                "env": AuthGuardRuntime._role_payload(
+                    common
+                    | {
+                        POLICY_API_KEY: api_key,
+                        "AG_AUTHN_RESIGN_PRIVATE_KEY_BASE64": resign_b64,
+                        "AG_AUTHZ_CANONICAL_TOKEN_PUBLIC_KEY_BASE64": canonical_public,
+                        "AG_AUTHZ_SCOPE_HMAC_KEY": hmac_key,
+                        "AG_AUTHZ_LDAP_BIND_PASSWORD": bind_password,
+                    }
+                )
+            },
+        )
+        AuthGuardRuntime._persist_secret(
+            namespace,
+            AUTH_SECRET,
+            {
+                "AG_LDAP_BIND_PASSWORD": bind_password,
+                POLICY_API_KEY: api_key,
+                SCOPE_HMAC_KEY: hmac_key,
+                GATEWAY_PUBLIC_KEY: resign_public,
+                "redis-password": redis_password,
+                "canonical-jwks": jwks,
+            },
+        )
         return AUTH_SECRET, bind_password
 
     @staticmethod
@@ -343,19 +412,21 @@ class AuthGuardRuntime:
 
     @staticmethod
     def _ensure_support(
-        authguard_namespace: str, mock_github_namespace: str, bind_password: str
+        authguard_namespace: str, bind_password: str
     ) -> None:
         from verifier.infra._ldap import LDAPDeployment
-        from verifier.infra._mock_github import MockGitHubDeployment
 
         if not bind_password:
             bind_password = AuthGuardRuntime._secret_value(
-                authguard_namespace, "AUTHGUARD_LDAP_BIND_PASSWORD"
+                authguard_namespace, "AG_LDAP_BIND_PASSWORD"
             )
         LDAPDeployment.deploy(
-            authguard_namespace, AuthGuardRuntime._ldap_config(bind_password)
+            authguard_namespace,
+            AuthGuardRuntime._ldap_config(
+                bind_password,
+                AuthGuardRuntime._ensure_acceptance_credentials(authguard_namespace),
+            ),
         )
-        MockGitHubDeployment.deploy(mock_github_namespace)
 
     @staticmethod
     def _reset_authguard_schema() -> None:
@@ -375,13 +446,13 @@ class AuthGuardRuntime:
         redis_url: str | None = None,
     ) -> str:
         mock_url = mock_url or (
-            f"http://{MOCK_GITHUB_NAME}.{config.MOCK_GITHUB_NAMESPACE}.svc.cluster.local:8080"
+            f"https://{MOCK_GITHUB_NAME}.{config.MOCK_GITHUB_NAMESPACE}.svc.cluster.local:8080"
         )
         ldap_url = ldap_url or (
             f"ldap://{LDAP_NAME}.{authguard_namespace}.svc.cluster.local:389"
         )
         redis_url = redis_url or (
-            f"redis://{AUTHGUARD_REDIS_NAME}.{authguard_namespace}.svc.cluster.local:6379"
+            f"rediss://{AUTHGUARD_REDIS_NAME}.{authguard_namespace}.svc.cluster.local:6379"
         )
         database = parse.quote(AuthGuardRuntime._postgres_database(), safe="")
         postgres_url = (
@@ -389,206 +460,149 @@ class AuthGuardRuntime:
             f"&options=-csearch_path%3D{AUTHGUARD_SCHEMA}"
         )
         document = {
+            "server": {
+                "authn": {
+                    "service_name": "authguard-authn",
+                    "api_http_bind": "0.0.0.0:8082",
+                },
+                "authz": {
+                    "service_name": "authguard-authz",
+                    "api_http_bind": "0.0.0.0:9090",
+                    "ext_auth_grpc_bind": "0.0.0.0:8080",
+                    "scope_grpc_bind": "0.0.0.0:8081",
+                    "api_key": "${AG_AUTHZ_API_KEY}",
+                },
+                "tls": {
+                    "certificate_base64": "${AG_RUNTIME_TLS_CERTIFICATE_BASE64}",
+                    "private_key_base64": "${AG_RUNTIME_TLS_PRIVATE_KEY_BASE64}",
+                },
+            },
+            "backend-apps": {"flowgent": AuthGuardRuntime.application_registration()},
             "authn": {
-                "totp": {"enabled": False},
-                "oidc": {
+                "canonical": {
+                    "token": {
+                        "issuer": AUTHN_ISSUER,
+                        "audience": AUDIENCE,
+                        "partition": "prod",
+                        "ttl": "30m",
+                        "private_key_base64": "${AG_AUTHN_CANONICAL_TOKEN_PRIVATE_KEY_BASE64}",
+                    }
+                },
+                "resign": {
                     "enabled": True,
-                    "clients": {
-                        "flowgent": {
-                            "grantTypes": ["authorization_code"],
-                            "tokenEndpointAuthMethod": "none",
-                            "redirectUris": [f"{AUTHN_ISSUER}/auth/oidc/callback"],
-                            "scopes": ["openid", "profile", "api"],
-                            "browserSession": True,
-                        }
-                    },
+                    "private_key_base64": "${AG_AUTHN_RESIGN_PRIVATE_KEY_BASE64}",
                 },
                 "standalone": {
-                    "enabled": True,
-                    "issuer": f"urn:authguard:{config.RESOURCE_PREFIX}:standalone",
-                    "password": {"minLength": 12},
-                    "webauthn": {
-                        "enabled": False,
-                        "rpId": "",
-                        "rpOrigin": "",
-                        "rpName": APPLICATION_DISPLAY_NAME,
-                    },
-                },
-                "providers": {
-                    "github": {
-                        "type": "oauth2",
-                        "issuer": "https://github.com",
-                        "clientId": GITHUB_CLIENT_ID,
-                        "clientSecret": "${AUTHGUARD_GITHUB_CLIENT_SECRET}",
-                        "callbackUrl": (
-                            f"http://{BROWSER_HOST}:{config.LOCAL_GATEWAY_PORT}"
-                            "/auth/federation/oauth2/github/callback"
-                        ),
-                        "authorization": {
-                            "endpoint": f"{mock_url}/github/login/oauth/authorize",
-                            "scopes": ["read:user", "user:email"],
-                        },
-                        "token": {
-                            "endpoint": f"{mock_url}/github/login/oauth/access_token",
-                            "method": "POST",
-                        },
-                        "identity": {
-                            "endpoint": f"{mock_url}/github/user",
-                            "subject": "$.id",
-                            "username": "$.login",
-                            "email": "$.email",
-                            "trustedClaims": {"tenant_id": "$.tenant_id"},
+                    "oidc_server": {
+                        "enabled": True,
+                        "clients": {
+                            "flowgent": {
+                                "grant_types": ["authorization_code"],
+                                "token_endpoint_auth_method": "none",
+                                "redirect_uris": [f"{AUTHN_ISSUER}/auth/oidc/callback"],
+                                "scopes": ["openid", "profile", "api"],
+                                "browser_session": True,
+                            }
                         },
                     }
                 },
-                "accountLinking": {
-                    "strategy": "first-login",
-                    "authoritativeProviders": [],
-                    "allowLink": {},
-                },
-                "challengeTtl": "2m",
-                "token": {
-                    "issuer": AUTHN_ISSUER,
-                    "audience": AUDIENCE,
-                    "ttl": "30m",
-                    "privateKey": "${AUTHGUARD_AUTHN_SESSION_PRIVATE_KEY}",
-                },
-            },
-            "server": {
-                "authn_port": 8082,
-                "service_name": "authguard-authz",
-                "host": "0.0.0.0",
-                "port": 8080,
-                "scope_port": 8081,
-                "shutdown_timeout": "15s",
-                "request": {"max_message_bytes": 1048576, "timeout": "5s"},
-                "response": {"max_message_bytes": 1048576},
-                "performance": {"worker_threads": 2, "max_in_flight_requests": 4096},
-            },
-            "logging": {"mode": "JSON", "level": "info,tower_http=info"},
-            "mgmt": {
-                "enabled": True,
-                "host": "0.0.0.0",
-                "port": 9091,
-                "context_path": "/",
-                "health": {"liveness_path": "/healthz", "readiness_path": "/readyz"},
-                "metrics": {"enabled": True, "path": "/metrics"},
-                "otel": {
-                    "enabled": False,
-                    "endpoint": "http://127.0.0.1:4317",
-                    "protocol": "grpc",
-                    "timeout": "5s",
-                    "sample_rate": 1.0,
-                },
-            },
-            "authz": {
-                "api": {
-                    "enabled": True,
-                    "host": "0.0.0.0",
-                    "port": 9090,
-                    "token": "",
-                },
-                "identity": {
-                    "token_header": "authorization",
-                    "principal_id_claim": "principal_id",
-                    "principal_kind_claim": "principal_kind",
-                    "groups_claim": "authguard_group_ids",
-                },
-                "scope_delivery": {
-                    "direct_urn_limit": 32,
-                    "max_direct_header_bytes": 8192,
-                    "direct_context_hmac_key": "${AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY}",
-                    "context_ttl": "30s",
-                    "scope_token_ttl": "30s",
-                },
-                "principal_discovery": {
-                    "keycloak": [],
-                    "ldap": [
-                        {
-                            "enabled": True,
-                            "discovery_id": "e2e-flowgent-corporate-ldap",
-                            "url": ldap_url,
-                            "issuer": LDAP_ISSUER,
-                            "base_dn": "dc=example,dc=org",
-                            "auth": {
-                                "bind_dn": "cn=svc-authguard,ou=Users,dc=example,dc=org",
-                                "bind_password": "${AUTHGUARD_LDAP_BIND_PASSWORD}",
-                            },
-                            "user": {
-                                "search_base": "",
-                                "object_filter": "(objectClass=posixAccount)",
-                                "id_attribute": "uidNumber",
-                                "name_attribute": "cn",
-                                "display_name_attribute": "displayName",
-                                "email_attribute": "mail",
-                                "search_attributes": [
-                                    "cn",
-                                    "displayName",
-                                    "mail",
-                                    "uidNumber",
-                                ],
-                            },
-                            "group": {
-                                "search_base": "",
-                                "object_filter": "(objectClass=posixGroup)",
-                                "id_attribute": "gidNumber",
-                                "name_attribute": "ou",
-                                "display_name_attribute": "ou",
-                                "search_attributes": ["ou", "gidNumber"],
-                            },
-                            "connect_timeout": "3s",
-                            "request_timeout": "10s",
-                            "max_page_size": 100,
-                            "allow_insecure": True,
-                        }
-                    ],
-                    "custom": [],
-                    "scim": {
-                        "enabled": False,
-                        "discovery_id": "disabled",
-                        "issuer": LDAP_ISSUER,
+                "federation": {
+                    "ldap": {
+                        "enabled": True,
+                        "url": ldap_url,
+                        "base_dn": "dc=example,dc=org",
+                        "bind_dn": "cn=svc-authguard,ou=Users,dc=example,dc=org",
+                        "bind_password": "${AG_AUTHN_LDAP_BIND_PASSWORD}",
+                        "user_filter": "(cn={login})",
+                        "subject_attribute": "uidNumber",
+                        "display_name_attribute": "displayName",
+                        "allow_insecure": True,
+                    },
+                    "oauth2": {
+                        "static_providers": [
+                            {
+                                "id": "github",
+                                "enabled": True,
+                                "client_id": GITHUB_CLIENT_ID,
+                                "secret_ref": "AG_AUTHN_OAUTH2_GITHUB_SECRET",
+                                "tls": {
+                                    "enabled": True,
+                                    "trust_ca_cert_base64": "${AG_AUTHN_OAUTH2_GITHUB_TLS_CA}",
+                                },
+                                "callback_url": f"{AUTHN_ISSUER}/auth/federation/oauth2/github/callback",
+                                "authorization": {
+                                    "endpoint": f"{mock_url}/github/login/oauth/authorize",
+                                    "scopes": ["read:user", "user:email"],
+                                },
+                                "token": {
+                                    "endpoint": f"{mock_url}/github/login/oauth/access_token",
+                                    "method": "POST",
+                                    "headers": {"accept": "application/json"},
+                                },
+                                "identity": {
+                                    "endpoint": f"{mock_url}/github/user",
+                                    "subject": "$.id",
+                                    "username": "$.login",
+                                    "email": "$.email",
+                                    "trusted_claims": {"tenant_id": "$.tenant_id"},
+                                },
+                            }
+                        ]
                     },
                 },
-                "resign": {"enabled": False, "max_ttl": "60s", "private_key_b64": ""},
             },
             "storage": {
                 "provider": "Postgres",
-                "bootstrap_policy": None,
-                "sqlite": {
-                    "url": "sqlite:///tmp/authguard.db",
-                    "max_connections": 1,
-                    "connect_timeout": "5s",
-                },
                 "postgres": {
                     "url": postgres_url,
                     "username": pg_user,
-                    "password": "${AUTHGUARD__STORAGE__POSTGRES__PASSWORD}",
                     "max_connections": 10,
-                    "min_connections": 0,
-                    "connect_timeout": "5s",
-                    "idle_timeout": "10m",
-                    "validate_on_acquire": True,
                 },
             },
             "cache": {
                 "provider": "Redis",
-                "memory": {
-                    "initial_capacity": 32,
-                    "max_capacity": 65535,
-                    "ttl": "1h",
-                    "eviction_policy": "LRU",
-                },
                 "redis": {
                     "nodes": [redis_url],
                     "username": "default",
-                    "password": "${AUTHGUARD__CACHE__REDIS__PASSWORD}",
                     "key_prefix": f"{config.RESOURCE_PREFIX}:authguard",
-                    "connection_timeout": "3s",
-                    "response_timeout": "6s",
-                    "retries": 8,
-                    "max_retry_wait": "15s",
-                    "min_retry_wait": "500ms",
-                    "read_from_replica": False,
+                },
+            },
+            "mgmt": {"otel": {"enabled": False}},
+            "authz": {
+                "policy": {
+                    "enabled": True,
+                    "environment": "prod",
+                    "public_key_base64": "${AG_AUTHZ_CANONICAL_TOKEN_PUBLIC_KEY_BASE64}",
+                },
+                "scope_delivery": {
+                    "direct_context_hmac_key": "${AG_AUTHZ_SCOPE_HMAC_KEY}"
+                },
+                "principal_discovery": {
+                    "ldap": {
+                        "enabled": True,
+                        "url": ldap_url,
+                        "base_dn": "dc=example,dc=org",
+                        "allow_insecure": True,
+                        "auth": {
+                            "bind_dn": "cn=svc-authguard,ou=Users,dc=example,dc=org",
+                            "bind_password": "${AG_AUTHZ_LDAP_BIND_PASSWORD}",
+                        },
+                        "user": {
+                            "object_filter": "(objectClass=posixAccount)",
+                            "id_attribute": "uidNumber",
+                            "name_attribute": "cn",
+                            "display_name_attribute": "displayName",
+                            "email_attribute": "mail",
+                            "search_attributes": ["cn", "mail", "uidNumber"],
+                        },
+                        "group": {
+                            "object_filter": "(objectClass=posixGroup)",
+                            "id_attribute": "gidNumber",
+                            "name_attribute": "ou",
+                            "display_name_attribute": "ou",
+                            "search_attributes": ["ou", "gidNumber"],
+                        },
+                    }
                 },
             },
         }
@@ -599,13 +613,14 @@ class AuthGuardRuntime:
         hosts = list(dict.fromkeys((APPLICATION_HOST, BROWSER_HOST)))
         return {
             "hosts": hosts,
-            "displayName": APPLICATION_DISPLAY_NAME,
+            "display_name": APPLICATION_DISPLAY_NAME,
             "logo": "/auth/assets/themes/custom/flowgent.svg",
             "theme": {
                 "id": "flowgent",
                 "stylesheet": "/auth/assets/themes/custom/flowgent.css",
             },
-            "returnUris": [f"https://{host}/**" for host in hosts],
+            "return_uris": [f"https://{host}/**" for host in hosts]
+            + [f"{AUTHN_ISSUER}/**"],
         }
 
     @staticmethod
@@ -623,13 +638,20 @@ class AuthGuardRuntime:
             raise RuntimeError("isolated AuthGuard image is unavailable")
         if not KubernetesImageManager.import_authguard_web():
             raise RuntimeError("isolated AuthGuard Web image is unavailable")
-        secret_name, bind_password = AuthGuardRuntime._ensure_secret(namespace)
+        from verifier.infra._mock_github import MockGitHubDeployment
+
+        AuthGuardDeployer.prepare_business_issuer(config.MOCK_GITHUB_NAMESPACE)
+        MockGitHubDeployment.deploy(config.MOCK_GITHUB_NAMESPACE)
+        github_ca = AuthGuardRuntime._tls_ca(
+            config.MOCK_GITHUB_NAMESPACE, MockGitHubDeployment.TLS_SECRET
+        )
+        secret_name, bind_password = AuthGuardRuntime._ensure_secret(
+            namespace, pg_password, github_ca
+        )
         AuthGuardRuntime._ensure_acceptance_credentials(namespace)
         AuthGuardRuntime._reset_authguard_schema()
-        AuthGuardRuntime._ensure_support(
-            namespace, config.MOCK_GITHUB_NAMESPACE, bind_password
-        )
-        jwks = AuthGuardRuntime._secret_value(namespace, "AUTHGUARD_AUTHN_SESSION_JWKS")
+        AuthGuardRuntime._ensure_support(namespace, bind_password)
+        jwks = AuthGuardRuntime._secret_value(namespace, "canonical-jwks")
         return {
             "application": {"enabled": False},
             "postgresql": {"enabled": False},
@@ -643,146 +665,144 @@ class AuthGuardRuntime:
                     "themeRevision": "1",
                 }
             },
-            "authguard-middleware": {
-                "enabled": True,
-                "adapter": {
+            "authguard": {
+                "server": {
                     "enabled": True,
-                    "existingSecret": secret_name,
-                    "hmacKey": "AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY",
-                },
-                "fullnameOverride": AUTHGUARD_NAME,
-                "secrets": {
-                    "provider": "kubernetes",
-                    "kubernetes": {"existingSecret": secret_name},
-                },
-                "redis_cluster": {
-                    "enabled": True,
-                    "fullnameOverride": AUTHGUARD_REDIS_NAME,
-                    "existingSecret": secret_name,
-                    "existingSecretPasswordKey": "AUTHGUARD__CACHE__REDIS__PASSWORD",
-                    "cluster": {"nodes": 3, "replicas": 0},
-                    "redis": {
-                        "resources": {
-                            "requests": {"cpu": "10m", "memory": "48Mi"},
-                            "limits": {"cpu": "250m", "memory": "192Mi"},
-                        }
-                    },
-                },
-                "postgresql": {"enabled": False},
-                "jaeger": {"enabled": False},
-                "envoy_gateway": {
-                    "enabled": True,
-                    "nameOverride": ENVOY_GATEWAY_NAME,
-                    "fullnameOverride": ENVOY_GATEWAY_NAME,
-                    "deployment": {"replicas": 1},
-                    "config": {
-                        "envoyGateway": {
-                            "gateway": {"controllerName": GATEWAY_CONTROLLER}
-                        }
-                    },
-                    "ext_authz": {
-                        "enabled": True,
-                        "gateway": {
-                            "create": True,
-                            "name": GATEWAY_NAME,
-                            "listenerPort": GATEWAY_LISTENER_PORT,
-                            "className": GATEWAY_CLASS,
-                            "controllerName": GATEWAY_CONTROLLER,
-                            "envoyDeploymentName": ENVOY_DATA_PLANE_NAME,
+                    "fullnameOverride": AUTHGUARD_NAME,
+                    "secrets": {
+                        "provider": "kubernetes",
+                        "kubernetes": {
+                            "authnSecretName": AUTHN_SECRET,
+                            "authzSecretName": AUTHZ_SECRET,
                         },
-                        "authguardRoute": {
-                            # Flowgent owns its cross-namespace API route. Keeping
-                            # the backend local to the business namespace avoids
-                            # an unnecessary ReferenceGrant for Service access.
-                            "enabled": False,
-                            "name": f"{config.RESOURCE_PREFIX}-api",
-                            "hostnames": [APPLICATION_HOST, BROWSER_HOST],
-                            "path": "/api/",
-                            "backend": {
-                                "name": f"{config.RELEASE_NAME}-apiserver",
-                                "port": 9999,
+                    },
+                    "redis_cluster": {
+                        "enabled": True,
+                        "fullnameOverride": AUTHGUARD_REDIS_NAME,
+                        "existingSecret": secret_name,
+                        "existingSecretPasswordKey": "redis-password",
+                        "cluster": {"nodes": 3, "replicas": 0},
+                        "redis": {
+                            "resources": {
+                                "requests": {"cpu": "10m", "memory": "48Mi"},
+                                "limits": {"cpu": "250m", "memory": "192Mi"},
+                            }
+                        },
+                    },
+                    "postgresql": {"enabled": False},
+                    "certmanager": {"enabled": False},
+                    "jaeger": {"enabled": False},
+                    "envoy_gateway": {
+                        "enabled": True,
+                        "nameOverride": ENVOY_GATEWAY_NAME,
+                        "fullnameOverride": ENVOY_GATEWAY_NAME,
+                        "deployment": {"replicas": 1},
+                        "config": {
+                            "envoyGateway": {
+                                "gateway": {"controllerName": GATEWAY_CONTROLLER}
+                            }
+                        },
+                        "ext_authz": {
+                            "enabled": True,
+                            "gateway": {
+                                "create": True,
+                                "name": GATEWAY_NAME,
+                                "httpPort": GATEWAY_LISTENER_PORT + 1,
+                                "tls": {"port": GATEWAY_LISTENER_PORT},
+                                "certs": {"ipAddresses": ["127.0.0.1"]},
+                                "className": GATEWAY_CLASS,
+                                "controllerName": GATEWAY_CONTROLLER,
+                                "envoyDeploymentName": ENVOY_DATA_PLANE_NAME,
+                            },
+                            "authguardRoute": {
+                                # Flowgent owns its cross-namespace API route. Keeping
+                                # the backend local to the business namespace avoids
+                                # an unnecessary ReferenceGrant for Service access.
+                                "enabled": False,
+                                "name": f"{config.RESOURCE_PREFIX}-api",
+                                "hostnames": [APPLICATION_HOST, BROWSER_HOST],
+                                "path": "/api/",
+                                "backend": {
+                                    "name": f"{config.RELEASE_NAME}-apiserver",
+                                    "port": 9999,
+                                },
+                            },
+                            "authnRoute": {
+                                "enabled": True,
+                                "name": "authguard-authn",
+                                "hostnames": [APPLICATION_HOST, BROWSER_HOST],
+                            },
+                            "protectedRouteSelector": {
+                                "matchLabels": {"authguard.io/protected": "true"},
+                                "namespaces": {"from": "All"},
                             },
                         },
-                        "authnRoute": {
+                    },
+                    "authguard": {
+                        "authn": {
                             "enabled": True,
-                            "name": "authguard-authn",
-                            "hostnames": [APPLICATION_HOST, BROWSER_HOST],
+                            "replicaCount": 1,
+                            "image": {
+                                "repository": AUTHGUARD_IMAGE.rsplit(":", 1)[0],
+                                "tag": AUTHGUARD_IMAGE.rsplit(":", 1)[1],
+                                "pullPolicy": "Never",
+                            },
+                            "canonical_jwt": {
+                                "local_jwks": {
+                                    "inline": jwks,
+                                    "existing_config_map": "",
+                                },
+                                "remote_jwks": {"uri": "", "backend_refs": []},
+                            },
+                            "disruptionBudget": {"enabled": False},
                         },
-                        "protectedRouteSelector": {
-                            "matchLabels": {"authguard.io/protected": "true"},
-                            "namespaces": {"from": "All"},
-                        },
-                    },
-                },
-                "authguard": {
-                    "authn": {
-                        "enabled": True,
-                        "replicaCount": 1,
-                        "applications": {
-                            "flowgent": AuthGuardRuntime.application_registration()
-                        },
-                        "image": {
-                            "repository": AUTHGUARD_IMAGE.rsplit(":", 1)[0],
-                            "tag": AUTHGUARD_IMAGE.rsplit(":", 1)[1],
-                            "pullPolicy": "Never",
-                        },
-                        "canonical_jwt": {
-                            "issuer": AUTHN_ISSUER,
-                            "audiences": [AUDIENCE],
-                            "local_jwks": {"inline": jwks, "existing_config_map": ""},
-                            "remote_jwks": {"uri": "", "backend_refs": []},
-                        },
-                        "disruptionBudget": {"enabled": False},
-                    },
-                    "web": {
-                        "enabled": True,
-                        "replicaCount": 1,
-                        "image": {
-                            "repository": AUTHGUARD_WEB_IMAGE.rsplit(":", 1)[0],
-                            "tag": AUTHGUARD_WEB_IMAGE.rsplit(":", 1)[1],
-                            "pullPolicy": "Never",
-                        },
-                        "route": {
+                        "web": {
                             "enabled": True,
-                            "hostnames": [APPLICATION_HOST, BROWSER_HOST],
-                            "console": {"enabled": False, "hostnames": []},
+                            "replicaCount": 1,
+                            "image": {
+                                "repository": AUTHGUARD_WEB_IMAGE.rsplit(":", 1)[0],
+                                "tag": AUTHGUARD_WEB_IMAGE.rsplit(":", 1)[1],
+                                "pullPolicy": "Never",
+                            },
+                            "route": {
+                                "enabled": True,
+                                "hostnames": [APPLICATION_HOST, BROWSER_HOST],
+                                "dashboard": {"enabled": False, "hostnames": []},
+                            },
                         },
-                    },
-                    "authz": {
-                        "replicaCount": 1,
-                        "image": {
-                            "repository": AUTHGUARD_IMAGE.rsplit(":", 1)[0],
-                            "tag": AUTHGUARD_IMAGE.rsplit(":", 1)[1],
-                            "pullPolicy": "Never",
+                        "authz": {
+                            "replicaCount": 1,
+                            "image": {
+                                "repository": AUTHGUARD_IMAGE.rsplit(":", 1)[0],
+                                "tag": AUTHGUARD_IMAGE.rsplit(":", 1)[1],
+                                "pullPolicy": "Never",
+                            },
+                            "disruptionBudget": {"enabled": False},
+                            "networkPolicy": {"enabled": False},
                         },
-                        "disruptionBudget": {"enabled": False},
-                        "networkPolicy": {"enabled": False},
+                        "authguard-config": AuthGuardRuntime.runtime_config(
+                            namespace, pg_host, pg_port, pg_user
+                        ),
                     },
-                    "authguard-config": AuthGuardRuntime.runtime_config(
-                        namespace, pg_host, pg_port, pg_user
-                    ),
-                },
+                }
             },
         }
 
     @staticmethod
     def sync_adapter_secret(source_namespace: str, target_namespace: str) -> str:
         AuthGuardRuntime._ensure_namespace(target_namespace, "flowgent")
-        hmac_key = AuthGuardRuntime._secret_value(
-            source_namespace, "AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY"
-        )
-        AuthGuardRuntime._apply(
+        AuthGuardRuntime._persist_secret(
+            target_namespace,
+            ADAPTER_SECRET,
             {
-                "apiVersion": "v1",
-                "kind": "Secret",
-                "metadata": {
-                    "name": ADAPTER_SECRET,
-                    "namespace": target_namespace,
-                    "labels": {"flowgent.io/e2e-owner": config.RESOURCE_PREFIX},
-                },
-                "type": "Opaque",
-                "stringData": {"AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY": hmac_key},
+                key: AuthGuardRuntime._secret_value(source_namespace, key)
+                for key in (SCOPE_HMAC_KEY, GATEWAY_PUBLIC_KEY)
             }
+            | {
+                "ca.crt": AuthGuardRuntime._tls_ca(
+                    source_namespace, f"{AUTHGUARD_NAME}-authz-tls"
+                )
+            },
         )
         return ADAPTER_SECRET
 
@@ -881,6 +901,21 @@ class AuthGuardRuntime:
         AuthGuardRuntime._reconcile_gateway_class(release, namespace)
         chart = str(config.HELM_CHART)
         with E2EProcessHelper.private_file(json.dumps(values)) as values_file:
+            rendered = subprocess.run(
+                ["helm", "template", release, chart, "-n", namespace, "-f", str(values_file)],
+                check=True, capture_output=True, text=True, timeout=60,
+            )
+            pki = [item for item in yaml.safe_load_all(rendered.stdout)
+                   if item and item.get("apiVersion") == "cert-manager.io/v1"]
+            for document in pki:
+                document.setdefault("metadata", {}).setdefault("namespace", namespace)
+                AuthGuardRuntime._apply(document)
+            if pki:
+                subprocess.run(
+                    ["kubectl", "-n", namespace, "wait", "--for=condition=Ready",
+                     "certificate", "-l", f"app.kubernetes.io/instance={release}", "--timeout=120s"],
+                    check=True, timeout=130,
+                )
             result = subprocess.run(
                 [
                     "helm",
@@ -949,10 +984,45 @@ class AuthGuardRuntime:
         print(f"  AuthGuard release ready: {namespace}/{release}")
 
     @staticmethod
-    def _forward(namespace: str, service: str, remote_port: int):
-        return E2EKubernetesDeployer.port_forward(
-            namespace, f"service/{service}", remote_port
+    def _tls_ca(namespace: str, name: str) -> str:
+        result = subprocess.run(
+            [
+                "kubectl",
+                "-n",
+                namespace,
+                "get",
+                "secret",
+                name,
+                "-o",
+                "jsonpath={.data.ca\\.crt}",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=20,
         )
+        return base64.b64decode(result.stdout, validate=True).decode()
+
+    @staticmethod
+    @contextmanager
+    def _forward(
+        namespace: str, service: str, remote_port: int, *, tls_secret: str | None = None
+    ):
+        with E2EKubernetesDeployer.port_forward(
+            namespace, f"service/{service}", remote_port
+        ) as port:
+            if tls_secret:
+                TLS_TUNNELS[port] = ssl.create_default_context(
+                    cadata=AuthGuardRuntime._tls_ca(namespace, tls_secret)
+                )
+            try:
+                yield port
+            finally:
+                TLS_TUNNELS.pop(port, None)
+
+    @staticmethod
+    def _tunnel_url(port: int, path: str) -> str:
+        return f"{'https' if port in TLS_TUNNELS else 'http'}://127.0.0.1:{port}{path}"
 
     @staticmethod
     def _api(
@@ -977,13 +1047,15 @@ class AuthGuardRuntime:
         if token:
             request_headers["Authorization"] = f"Bearer {token}"
         req = request.Request(
-            f"http://127.0.0.1:{port}{path}",
+            AuthGuardRuntime._tunnel_url(port, path),
             data=body,
             method=method,
             headers=request_headers,
         )
         try:
-            with request.urlopen(req, timeout=20) as response:
+            with request.urlopen(
+                req, timeout=20, context=TLS_TUNNELS.get(port)
+            ) as response:
                 return response.status, response.headers, response_body(response)
         except error.HTTPError as response:
             return response.code, response.headers, response_body(response)
@@ -996,13 +1068,17 @@ class AuthGuardRuntime:
         credentials: tuple[str, str] | None = None,
     ) -> tuple[str, str]:
         """Complete the real AS ceremony and S256 code exchange over a private tunnel."""
-        opener = request.build_opener(
-            type(
-                "NoRedirect",
-                (request.HTTPRedirectHandler,),
-                {"redirect_request": lambda *_: None},
-            )()
-        )
+
+        class NoRedirect(request.HTTPRedirectHandler):
+            def redirect_request(self, *_):
+                return None
+
+        def opener_with_ca(context):
+            return request.build_opener(
+                NoRedirect(), request.HTTPSHandler(context=context)
+            )
+
+        opener = opener_with_ca(TLS_TUNNELS.get(authn_port))
         cookies = SimpleCookie()
 
         def send(path: str, *, payload: dict | None = None, form: dict | None = None):
@@ -1019,7 +1095,9 @@ class AuthGuardRuntime:
                 ),
             }
             req = request.Request(
-                f"http://127.0.0.1:{authn_port}{path}", data=body, headers=headers
+                AuthGuardRuntime._tunnel_url(authn_port, path),
+                data=body,
+                headers=headers,
             )
             try:
                 response = opener.open(req, timeout=20)
@@ -1039,28 +1117,21 @@ class AuthGuardRuntime:
         if credentials is not None:
             username, password = credentials
             status, _, ceremony = send(
-                "/auth/password/register",
-                payload={
-                    "login": username,
-                    "password": password,
-                    "displayName": ACCEPTANCE_DISPLAY_NAME,
-                },
+                "/auth/federation/ldap/verify",
+                payload={"login": username, "password": password},
             )
-            if status == 409:
-                status, _, ceremony = send(
-                    "/auth/password/verify",
-                    payload={"login": username, "password": password},
-                )
             if status != 200 or "accessToken" in ceremony:
-                raise RuntimeError(f"Password AS ceremony failed: HTTP {status}")
+                raise RuntimeError(f"LDAP AS ceremony failed: HTTP {status}")
         else:
-            status, _, connection = send("/auth/federation/oauth2/github/connect")
-            if status != 200 or mock_port is None:
+            status, redirect_headers, _ = send("/auth/federation/oauth2/github/connect")
+            if status not in (302, 303) or mock_port is None:
                 raise RuntimeError(f"GitHub federation connect failed: HTTP {status}")
-            provider = parse.urlsplit(connection["authorizationUri"])
+            provider = parse.urlsplit(redirect_headers["Location"])
             try:
-                opener.open(
-                    f"http://127.0.0.1:{mock_port}{provider.path}?{provider.query}",
+                opener_with_ca(TLS_TUNNELS[mock_port]).open(
+                    AuthGuardRuntime._tunnel_url(
+                        mock_port, provider.path + "?" + provider.query
+                    ),
                     timeout=20,
                 )
                 raise RuntimeError("GitHub provider did not return a callback")
@@ -1124,10 +1195,13 @@ class AuthGuardRuntime:
     def _social_login(namespace: str, mock_github_namespace: str) -> tuple[str, str]:
         with (
             AuthGuardRuntime._forward(
-                namespace, f"{AUTHGUARD_NAME}-authn", 8082
+                namespace,
+                f"{AUTHGUARD_NAME}-authn",
+                8082,
+                tls_secret=f"{AUTHGUARD_NAME}-authn-tls",
             ) as authn_port,
             AuthGuardRuntime._forward(
-                mock_github_namespace, MOCK_GITHUB_NAME, 8080
+                mock_github_namespace, MOCK_GITHUB_NAME, 8080, tls_secret="mock-github-tls"
             ) as mock_port,
         ):
             return AuthGuardRuntime._browser_login(authn_port, mock_port=mock_port)
@@ -1136,7 +1210,10 @@ class AuthGuardRuntime:
     def _standalone_login(namespace: str) -> tuple[str, str]:
         credentials = AuthGuardRuntime._ensure_acceptance_credentials(namespace)
         with AuthGuardRuntime._forward(
-            namespace, f"{AUTHGUARD_NAME}-authn", 8082
+            namespace,
+            f"{AUTHGUARD_NAME}-authn",
+            8082,
+            tls_secret=f"{AUTHGUARD_NAME}-authn-tls",
         ) as port:
             return AuthGuardRuntime._browser_login(port, credentials=credentials)
 
@@ -1146,6 +1223,7 @@ class AuthGuardRuntime:
         api_token: str,
         principal_id: str,
         acceptance_principal_id: str | None = None,
+        row_reader_principal_id: str | None = None,
     ) -> None:
         groups = {}
         for name in (
@@ -1163,7 +1241,7 @@ class AuthGuardRuntime:
                 {
                     "text": name,
                     "kinds": ["GROUP"],
-                    "provider_ids": ["e2e-flowgent-corporate-ldap"],
+                    "provider_ids": ["ldap"],
                     "per_provider_limit": 20,
                     "cursors": {},
                 },
@@ -1183,174 +1261,174 @@ class AuthGuardRuntime:
                     f"LDAP materialization failed for {name}: HTTP {status}"
                 )
             groups[name] = principal["id"]
-        status, _, current = AuthGuardRuntime._api(port, "/api/v1/policy", api_token)
-        if status != 200:
-            raise RuntimeError(f"Read AuthGuard policy failed: HTTP {status}")
-        revision = int(current["revision"])
-        status, _, updated = AuthGuardRuntime._api(
+        base = "urn:iam:prod:flowgent:flowgent-api:api/v1"
+        namespace_rows = f"{base}/{config.NAMESPACE_ID}"
+        # A role with no resource restriction inherits its policies' boundaries.
+        all_rows = None
+        graphs = f"{base}/*/graphs/**"
+        read, graph_list = "flowgent.api.read.get", "flowgent.api.read.graphs"
+        methods = {
+            read: "GET",
+            "flowgent.api.read.head": "HEAD",
+            "flowgent.api.operate.post": "POST",
+            "flowgent.api.operate.put": "PUT",
+            "flowgent.api.operate.patch": "PATCH",
+            "flowgent.api.delete": "DELETE",
+        }
+        policies = [
+            {"scope": scope, "method": method, "urn": f"{base}/{{namespace}}/**"}
+            for scope, method in methods.items()
+        ]
+        policies.append(
+            {
+                "scope": graph_list,
+                "method": "GET",
+                "urn": graphs,
+                "resource_filter": {
+                    "selector": "orh_agent_graph",
+                    "key_map": {"graphs": "name"},
+                },
+            }
+        )
+        policies.extend(
+            [
+                policy | {"version": 2, "statements": [{"effect": "DENY"}]}
+                for policy in (policies[0], policies[-1])
+            ]
+        )
+        status, _, published = AuthGuardRuntime._api(
             port,
             "/api/v1/policy",
             api_token,
             "PUT",
-            AuthGuardRuntime._policy(
-                revision, principal_id, acceptance_principal_id, group_principals=groups
-            ),
-            {"If-Match": str(revision)},
+            {
+                "schemaVersion": "v1",
+                "kind": "Policy",
+                "policyVersion": "v1",
+                "metadata": {
+                    "name": "flowgent-e2e-policy",
+                    "description": "Flowgent fixture policy",
+                },
+                "data": {"policies": policies},
+            },
         )
-        if status != 200 or int(updated.get("revision", 0)) <= revision:
-            raise RuntimeError(f"Replace AuthGuard policy failed: HTTP {status}")
+        if status != 200:
+            raise RuntimeError(
+                f"Publish Flowgent policy manifest failed: HTTP {status}"
+            )
+        status, _, published = AuthGuardRuntime._api(
+            port, "/api/v1/policy?published=true", api_token
+        )
+        if status != 200:
+            raise RuntimeError(f"List published Flowgent policies failed: HTTP {status}")
+        ids = {
+            (item["scope"], item["version"]): item["id"]
+            for item in published["policies"]
+        }
+        status, _, existing = AuthGuardRuntime._api(
+            port, "/api/v1/roles?published=true", api_token
+        )
+        if status != 200:
+            raise RuntimeError(f"List AuthGuard fixture roles failed: HTTP {status}")
+        roles = {item["name"]: item["id"] for item in existing.get("roles", [])}
+        read_scopes = [
+            scope for scope in methods if scope.startswith("flowgent.api.read.")
+        ] + [graph_list]
+        operate_scopes = read_scopes + [
+            scope for scope in methods if scope.startswith("flowgent.api.operate.")
+        ]
+        names = {
+            "global-platform-security": (
+                "Global Platform Security Administrator",
+                list(methods) + [graph_list],
+                all_rows,
+            ),
+            "security-automation-owners": (
+                "Security Automation Owner",
+                list(methods) + [graph_list],
+                f"{namespace_rows}/**",
+            ),
+            "emea-appsec": (
+                "Application Security Analyst",
+                operate_scopes,
+                f"{namespace_rows}/**",
+            ),
+            "global-model-risk": (
+                "Independent Model Risk Approver",
+                operate_scopes,
+                all_rows,
+            ),
+            "global-regulatory-audit": ("Regulatory Auditor", read_scopes, all_rows),
+        }
 
-    @staticmethod
-    def _policy(
-        revision: int,
-        github_principal_id: str,
-        acceptance_principal_id: str | None = None,
-        *,
-        group_principals: dict[str, str],
-    ) -> dict:
-        methods = {
-            "flowgent.api.read": ["GET"],
-            "flowgent.api.operate": ["POST", "PUT", "PATCH"],
-            "flowgent.api.delete": ["DELETE"],
-        }
-        actions = []
-        for action, action_methods in methods.items():
-            matchers = []
-            for depth in range(1, 7):
-                suffix = "/".join(
-                    f"{{segment_{index}}}" for index in range(1, depth + 1)
-                )
-                urn_suffix = "/".join(
-                    f"{{segment_{index}}}" for index in range(1, depth + 1)
-                )
-                matchers.append(
+        def role(name, scopes, version=1):
+            if name not in roles:
+                status, _, created = AuthGuardRuntime._api(
+                    port,
+                    "/api/v1/roles",
+                    api_token,
+                    "POST",
                     {
-                        "id": f"019c3a51-0000-7000-8000-{(list(methods).index(action) + 1) * 100 + depth:012x}",
-                        "methods": action_methods,
-                        "hosts": [],
-                        "path": f"/api/v1/{{namespace}}/{suffix}",
-                        "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{{namespace}}/{urn_suffix}",
-                        "parent_urns": [],
-                    }
+                        "name": name,
+                        "policy_ids": [ids[(scope, version)] for scope in scopes],
+                    },
                 )
-            actions.append(
-                {
-                    "identifier": action,
-                    "description": action,
-                    "route_matchers": matchers,
-                }
+                if status != 201:
+                    raise RuntimeError(f"Publish role {name} failed: HTTP {status}")
+                roles[name] = created["id"]
+            return roles[name]
+
+        def bind(principal, role_id, urn, conditions=None):
+            payload = {
+                "principal_id": principal,
+                "role_id": role_id,
+                "resource_urn": urn,
+            }
+            if conditions:
+                payload["conditions"] = conditions
+            status, _, problem = AuthGuardRuntime._api(
+                port, "/api/v1/role-bindings", api_token, "POST", payload
             )
-        roles = [
-            {
-                "id": "019c3a51-0000-7000-8000-000000000001",
-                "name": "Global Platform Security Administrator",
-                "description": "Break-glass governed administration of Flowgent security automation",
-                "action_ids": list(methods),
-            },
-            {
-                "id": "019c3a51-0000-7000-8000-000000000002",
-                "name": "Security Automation Owner",
-                "description": "Own, operate, and retire security autonomy workflows",
-                "action_ids": list(methods),
-            },
-            {
-                "id": "019c3a51-0000-7000-8000-000000000003",
-                "name": "Application Security Analyst",
-                "description": "Investigate findings and operate remediation graphs without destructive administration",
-                "action_ids": ["flowgent.api.read", "flowgent.api.operate"],
-            },
-            {
-                "id": "019c3a51-0000-7000-8000-000000000004",
-                "name": "Independent Model Risk Approver",
-                "description": "Review evidence and resolve human approval gates",
-                "action_ids": ["flowgent.api.read", "flowgent.api.operate"],
-            },
-            {
-                "id": "019c3a51-0000-7000-8000-000000000005",
-                "name": "Regulatory Auditor",
-                "description": "Read-only access to runs, traces, approvals, and immutable evidence",
-                "action_ids": ["flowgent.api.read"],
-            },
-        ]
-        tenant_scope = "urn:iam:prod:flowgent:global:example-corp:namespace/**"
-        bindings = [
-            {
-                "id": "019c3a51-0000-7000-8000-000000000006",
-                "principal_id": github_principal_id,
-                "role_id": "019c3a51-0000-7000-8000-000000000001",
-                "effect": "ALLOW",
-                "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{config.NAMESPACE_ID}/**",
-                "conditions": {},
-            },
-            {
-                "id": "019c3a51-0000-7000-8000-000000000007",
-                "principal_id": github_principal_id,
-                "role_id": "019c3a51-0000-7000-8000-000000000001",
-                "effect": "DENY",
-                "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{config.NAMESPACE_ID}/agent-graphs/security-autonomy-fixer/**",
-                "conditions": {},
-            },
-            {
-                "id": "019c3a51-0000-7000-8000-000000000008",
-                "principal_id": group_principals["global-platform-security"],
-                "role_id": "019c3a51-0000-7000-8000-000000000001",
-                "effect": "ALLOW",
-                "resource_urn": tenant_scope,
-                "conditions": {},
-            },
-            {
-                "id": "019c3a51-0000-7000-8000-000000000009",
-                "principal_id": group_principals["security-automation-owners"],
-                "role_id": "019c3a51-0000-7000-8000-000000000002",
-                "effect": "ALLOW",
-                "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{config.NAMESPACE_ID}/**",
-                "conditions": {},
-            },
-            {
-                "id": "019c3a51-0000-7000-8000-00000000000a",
-                "principal_id": group_principals["emea-appsec"],
-                "role_id": "019c3a51-0000-7000-8000-000000000003",
-                "effect": "ALLOW",
-                "resource_urn": f"urn:iam:prod:flowgent:global:example-corp:namespace/{config.NAMESPACE_ID}/**",
-                "conditions": {},
-            },
-            {
-                "id": "019c3a51-0000-7000-8000-00000000000b",
-                "principal_id": group_principals["global-model-risk"],
-                "role_id": "019c3a51-0000-7000-8000-000000000004",
-                "effect": "ALLOW",
-                "resource_urn": tenant_scope,
-                "conditions": {"subject": {"mfa": True}},
-            },
-            {
-                "id": "019c3a51-0000-7000-8000-00000000000c",
-                "principal_id": group_principals["global-regulatory-audit"],
-                "role_id": "019c3a51-0000-7000-8000-000000000005",
-                "effect": "ALLOW",
-                "resource_urn": tenant_scope,
-                "conditions": {},
-            },
-        ]
+            if status not in (201, 409):
+                raise RuntimeError(
+                    f"Publish Flowgent role binding failed: HTTP {status} ({problem.get('code', 'unknown error')})"
+                )
+
+        for group, (name, scopes, restriction) in names.items():
+            bind(
+                groups[group],
+                role(name, scopes),
+                restriction,
+                {"subject": {"mfa": True}} if group == "global-model-risk" else None,
+            )
+        regular = role("Flowgent GitHub OAuth User", list(methods) + [graph_list])
+        bind(principal_id, regular, f"{namespace_rows}/**")
+        if row_reader_principal_id:
+            general_reader = role("Flowgent Resource Reader", [read])
+            list_reader = role("Flowgent Scoped Graph List", [graph_list])
+            denied_item = role("Flowgent Restricted Graph Item", [read], 2)
+            denied_row = role("Flowgent Restricted Graph Row", [graph_list], 2)
+            bind(row_reader_principal_id, general_reader, f"{namespace_rows}/**")
+            bind(
+                row_reader_principal_id, list_reader, f"{namespace_rows}/graphs/{ROW_SCOPE_GRAPH}"
+            )
+            bind(
+                row_reader_principal_id,
+                denied_item,
+                f"{namespace_rows}/agent-graphs/security-autonomy-fixer",
+            )
+            bind(
+                row_reader_principal_id,
+                denied_row,
+                f"{namespace_rows}/graphs/security-autonomy-fixer",
+            )
         if acceptance_principal_id:
-            bindings.append(
-                {
-                    "id": "019c3a51-0000-7000-8000-00000000000d",
-                    "principal_id": acceptance_principal_id,
-                    "role_id": "019c3a51-0000-7000-8000-000000000001",
-                    "effect": "ALLOW",
-                    "resource_urn": (
-                        "urn:iam:prod:flowgent:global:example-corp:namespace/"
-                        f"{config.NAMESPACE_ID}/**"
-                    ),
-                    "conditions": {},
-                }
+            admin = names["global-platform-security"]
+            bind(
+                acceptance_principal_id,
+                role(admin[0], admin[1]),
+                f"{namespace_rows}/**",
             )
-        return {
-            "revision": revision,
-            "actions": actions,
-            "roles": roles,
-            "role_bindings": bindings,
-        }
 
     @staticmethod
     def _wait_authguard_ready(namespace: str) -> None:
@@ -1415,6 +1493,25 @@ class AuthGuardRuntime:
         raise RuntimeError("AuthGuard Gateway listener was not programmed within 300s")
 
     @staticmethod
+    def ensure_row_scope_fixture(port: int) -> None:
+        base = f"/api/v1/{config.NAMESPACE_ID}/agent-graphs"
+        status, _, _ = AuthGuardRuntime._api(port, f"{base}/{ROW_SCOPE_GRAPH}", "")
+        if status == 200:
+            return
+        if status != 404:
+            raise RuntimeError(f"Read row-scope graph fixture failed: HTTP {status}")
+        status, _, _ = AuthGuardRuntime._api(port, base, "", "POST", {
+            "name": ROW_SCOPE_GRAPH,
+            "kind": "graph",
+            "description": "AuthGuard row-scope proof",
+            "nodes": [{"id": "noop", "kind": "noop"}],
+            "edges": [],
+            "runtime_mode": "session",
+        })
+        if status != 201:
+            raise RuntimeError(f"Create row-scope graph fixture failed: HTTP {status}")
+
+    @staticmethod
     def bootstrap_and_verify(
         namespace: str,
         *,
@@ -1432,13 +1529,32 @@ class AuthGuardRuntime:
         acceptance_token, acceptance_principal_id = AuthGuardRuntime._standalone_login(
             namespace
         )
-        api_token = AuthGuardRuntime._secret_value(
-            namespace, "AUTHGUARD__AUTHZ__API__TOKEN"
-        )
+        row_token = ""
+        row_principal_id = None
+        if verify_resource_scope:
+            password = AuthGuardRuntime._secret_value(
+                namespace, "AG_LDAP_BIND_PASSWORD"
+            )
+            with AuthGuardRuntime._forward(
+                namespace,
+                f"{AUTHGUARD_NAME}-authn",
+                8082,
+                tls_secret=f"{AUTHGUARD_NAME}-authn-tls",
+            ) as port:
+                row_token, row_principal_id = AuthGuardRuntime._browser_login(
+                    port, credentials=(ROW_READER_USERNAME, password)
+                )
+        api_token = AuthGuardRuntime._secret_value(namespace, POLICY_API_KEY)
         authz_service = AUTHGUARD_NAME
-        with AuthGuardRuntime._forward(namespace, authz_service, 9090) as port:
+        with AuthGuardRuntime._forward(
+            namespace, authz_service, 9090, tls_secret=f"{AUTHGUARD_NAME}-authz-tls"
+        ) as port:
             AuthGuardRuntime._install_policy(
-                port, api_token, github_principal_id, acceptance_principal_id
+                port,
+                api_token,
+                github_principal_id,
+                acceptance_principal_id,
+                row_principal_id,
             )
 
         if verify_resource_scope:
@@ -1448,6 +1564,7 @@ class AuthGuardRuntime:
             with AuthGuardRuntime._forward(
                 flowgent_namespace, f"{config.RELEASE_NAME}-apiserver", 9990
             ) as internal_api_port:
+                AuthGuardRuntime.ensure_row_scope_fixture(internal_api_port)
                 status, _, _ = AuthGuardRuntime._api(
                     internal_api_port,
                     f"/api/v1/{config.NAMESPACE_ID}/agent-graphs/security-autonomy-fixer",
@@ -1478,7 +1595,10 @@ class AuthGuardRuntime:
         if rc != 0 or not service.strip():
             raise RuntimeError("Envoy data-plane Service was not created")
         with AuthGuardRuntime._forward(
-            namespace, service.strip(), GATEWAY_LISTENER_PORT
+            namespace,
+            service.strip(),
+            GATEWAY_LISTENER_PORT,
+            tls_secret=f"{AUTHGUARD_NAME}-gateway-tls",
         ) as gateway_port:
             status, _, metadata = AuthGuardRuntime._api(
                 gateway_port,
@@ -1486,18 +1606,29 @@ class AuthGuardRuntime:
                 "",
                 headers={"Host": APPLICATION_HOST},
             )
+            discovery_status, _, discovery = AuthGuardRuntime._api(
+                gateway_port,
+                "/.well-known/openid-configuration",
+                "",
+                headers={"Host": BROWSER_HOST},
+            )
+            if (
+                discovery_status != 200
+                or discovery.get("issuer") != AUTHN_ISSUER
+                or "S256" not in discovery.get("code_challenge_methods_supported", [])
+            ):
+                raise RuntimeError(
+                    f"Gateway OIDC discovery failed: HTTP {discovery_status}"
+                )
             application = metadata.get("bizApp", {})
             if status != 200 or application.get("id") != "flowgent":
                 raise RuntimeError(
                     f"AuthN Application metadata failed: HTTP {status} application={application}"
                 )
-            standalone = metadata.get("standalone", {})
-            if not standalone.get("password", {}).get("enabled") or standalone.get(
-                "password", {}
-            ).get("totp", {}).get("enabled"):
+            providers = metadata.get("federation", {}).get("ldap", [])
+            if not providers or providers[0].get("totp", {}).get("enabled"):
                 raise RuntimeError(
-                    "acceptance login metadata must enable password and omit TOTP: "
-                    f"{standalone}"
+                    "Acceptance LDAP login requires an enabled password form without TOTP"
                 )
             status, _, _ = AuthGuardRuntime._api(
                 gateway_port,
@@ -1509,7 +1640,7 @@ class AuthGuardRuntime:
                 raise RuntimeError(f"Hosted Login route failed: HTTP {status}")
             status, _, graph_page = AuthGuardRuntime._api(
                 gateway_port,
-                f"/api/v1/{config.NAMESPACE_ID}/agent-graphs",
+                f"/api/v1/{config.NAMESPACE_ID}/graphs",
                 token,
                 headers={"Host": APPLICATION_HOST},
             )
@@ -1519,7 +1650,7 @@ class AuthGuardRuntime:
                 )
             status, _, _ = AuthGuardRuntime._api(
                 gateway_port,
-                f"/api/v1/{config.NAMESPACE_ID}/agent-graphs",
+                f"/api/v1/{config.NAMESPACE_ID}/graphs",
                 "",
                 headers={"Host": APPLICATION_HOST},
             )
@@ -1528,24 +1659,28 @@ class AuthGuardRuntime:
                     f"anonymous Gateway API request did not fail closed: HTTP {status}"
                 )
             if verify_resource_scope:
+                status, _, graph_page = AuthGuardRuntime._api(
+                    gateway_port, f"/api/v1/{config.NAMESPACE_ID}/graphs", row_token,
+                    headers={"Host": APPLICATION_HOST},
+                )
+                if status != 200:
+                    raise RuntimeError(f"Scoped graph collection returned HTTP {status}")
                 graph_items = (
                     graph_page
                     if isinstance(graph_page, list)
                     else graph_page.get("items", [])
                 )
-                visible_agent_graph_ids = {
-                    item.get("agent_graph_id")
+                visible_agent_graph_names = {
+                    item.get("name")
                     for item in graph_items
                     if isinstance(item, dict)
                 }
-                if "security-autonomy-fixer" in visible_agent_graph_ids:
-                    raise RuntimeError(
-                        "AuthGuard row-level DENY was not appended to the AgentGraph repository query"
-                    )
+                if visible_agent_graph_names != {ROW_SCOPE_GRAPH}:
+                    raise RuntimeError(f"AuthGuard returned unexpected scoped graphs: {visible_agent_graph_names}")
                 status, _, _ = AuthGuardRuntime._api(
                     gateway_port,
                     f"/api/v1/{config.NAMESPACE_ID}/agent-graphs/security-autonomy-fixer",
-                    token,
+                    row_token,
                     headers={"Host": APPLICATION_HOST},
                 )
                 if status != 403:
@@ -1561,12 +1696,12 @@ class AuthGuardRuntime:
                 )
                 if status != 200:
                     raise RuntimeError(
-                        "standalone acceptance administrator could not access the retained "
+                        "LDAP acceptance administrator could not access the retained "
                         f"fixture through Envoy/AuthGuard: HTTP {status}"
                     )
             status, _, _ = AuthGuardRuntime._api(
                 gateway_port,
-                f"/api/v1/{config.RESOURCE_PREFIX}-forbidden/agent-graphs",
+                f"/api/v1/{config.RESOURCE_PREFIX}-forbidden/graphs",
                 token,
                 headers={"Host": APPLICATION_HOST},
             )
@@ -1577,18 +1712,19 @@ class AuthGuardRuntime:
                 )
             status, _, _ = AuthGuardRuntime._api(
                 gateway_port,
-                f"/api/v1/{config.NAMESPACE_ID}/agent-graphs",
+                f"/api/v1/{config.NAMESPACE_ID}/graphs",
                 "invalid",
                 headers={"Host": APPLICATION_HOST},
             )
             if status not in (401, 403):
                 raise RuntimeError(f"invalid JWT did not fail closed: HTTP {status}")
         with AuthGuardRuntime._forward(
-            flowgent_namespace, f"{config.RELEASE_NAME}-apiserver", 9999
+            flowgent_namespace, f"{config.RELEASE_NAME}-apiserver", 9999,
+            tls_secret=f"{config.RELEASE_NAME}-apiserver-tls"
         ) as external_api_port:
             status, _, _ = AuthGuardRuntime._api(
                 external_api_port,
-                f"/api/v1/{config.NAMESPACE_ID}/agent-graphs",
+                f"/api/v1/{config.NAMESPACE_ID}/graphs",
                 "",
             )
             if status != 401:
@@ -1597,11 +1733,12 @@ class AuthGuardRuntime:
                     f"HTTP {status}"
                 )
         with AuthGuardRuntime._forward(
-            flowgent_namespace, f"{config.RELEASE_NAME}-web", 8080
+            flowgent_namespace, f"{config.RELEASE_NAME}-web", 8080,
+            tls_secret=f"{config.RELEASE_NAME}-web-tls"
         ) as web_port:
             status, _, _ = AuthGuardRuntime._api(
                 web_port,
-                f"/api/v1/{config.NAMESPACE_ID}/agent-graphs",
+                f"/api/v1/{config.NAMESPACE_ID}/graphs",
                 "",
                 headers={"Host": APPLICATION_HOST},
             )
@@ -1618,7 +1755,7 @@ class AuthGuardRuntime:
         print(
             "  AuthGuard E2E passed: Application metadata + Hosted Login + LDAP "
             f"discovery/materialization + GitHub OAuth + {scope_result}"
-            "standalone password acceptance login + gateway/direct-port fail-closed"
+            "LDAP password acceptance login + gateway/direct-port fail-closed"
         )
 
 
@@ -1668,6 +1805,35 @@ class AuthGuardDeployer(BaseDeployer):
                 self.namespace, self.context.namespace
             ),
         )
+
+    @staticmethod
+    def prepare_business_issuer(namespace: str) -> None:
+        for kind, name, spec in (
+            ("Issuer", "flowgent-edge-selfsigned", {"selfSigned": {}}),
+            (
+                "Certificate",
+                "flowgent-edge-ca",
+                {
+                    "commonName": "Flowgent E2E CA",
+                    "isCA": True,
+                    "secretName": "flowgent-edge-ca",
+                    "issuerRef": {"name": "flowgent-edge-selfsigned", "kind": "Issuer"},
+                },
+            ),
+            ("Issuer", "flowgent-edge-ca", {"ca": {"secretName": "flowgent-edge-ca"}}),
+        ):
+            AuthGuardRuntime._apply(
+                {
+                    "apiVersion": "cert-manager.io/v1",
+                    "kind": kind,
+                    "metadata": {
+                        "name": name,
+                        "namespace": namespace,
+                        "labels": {"flowgent.io/e2e-owner": config.RESOURCE_PREFIX},
+                    },
+                    "spec": spec,
+                }
+            )
 
     def verify(self, *, resource_scope: bool = True) -> None:
         self.step(

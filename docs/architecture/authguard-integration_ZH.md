@@ -1,57 +1,26 @@
-# AuthGuard 集成边界
+# AuthGuard 集成
 
-Flowgent 不再实现认证、身份联邦、Session、Role、Policy、API Key 或授权决策；这些
-职责全部归 AuthGuard 及其 Envoy Gateway 集成所有。
+Flowgent 使用 AuthGuard **6.2.0**，Go SDK 固定到发布提交 `5d10a4a97fd9`。Helm 依赖来自 `oci://ghcr.io/wl4g/authguard-charts`，OCI 清单摘要为 `sha256:ae024157f2d83e2f118c055cea06d8631ad072d1989e11d9fcea06d28758d5aa`。仓库保存两层 Helm 锁文件和依赖包。
 
-Flowgent API 使用官方 `authguard/sdk/golang` 模块，锁定到 2.3.7 对应的源码提交
-`8cbce778d9a0`，由 `AuthguardAuthzClient` 提供网关注入签名访问上下文的校验过滤器，
-并按 HTTP 动作调用 `CurrentScopeForAction`，防止 READ 上下文被复用于 UPDATE/DELETE。
-Adapter 把
-`urn:iam:prod:flowgent:global:<tenant>:namespace/<namespace>/**` Grant 编译为
-嵌入官方 `model.SqlScope` 的 `FlowgentSqlScope`，由 Repository 附加到业务查询。每个
-Repository 声明自身的实体资源路径，例如 `graphs/{agent_graph_id}` 或
-`runs/{graph_run_id}/node-runs/{node_run_id}`。Adapter 先根据签名请求中的 `resource_urn`
-选择匹配映射，再由 SDK 编译 allow/deny Grant，避免共表别名互相越权。读取、更新、删除
-均附加该谓词；创建与 upsert 则通过候选行查询或事务校验授权范围。Helm 关闭集成时，
-`FlowgentSqlScope` 使用空实现，因此 Flowgent 不会强制依赖 AuthGuard 运行时。
+| 模式 | 部署 IAM | 启用业务集成 |
+|---|---:|---:|
+| 独立运行 | false | false |
+| 随应用部署 IAM | true | true |
+| 共用 IAM | false | true |
 
-API Service 默认是 `ClusterIP`。公网请求必须经过 AuthGuard 管理的 Gateway 并进入
-`:9999` 受保护监听器；缺少、无效、过期、动作不匹配或冲突的 AuthGuard Context
-一律失败关闭。Controller、JM、TM、Sandbox 与 Notifier 使用独立的 `:9990` 内部
-控制面监听器，其 dummy SDK scope 仅用于维持分布式执行，不实现任何 Flowgent AuthN，
-也不得挂载到公网 Gateway。
+两个开关分别为 `authguard.server.enabled` 和 `authguard.integration.enabled`，默认独立运行。[随应用部署配置](../../deploy/helm/flowgent/values-bundled-iam.yaml) · [共用 IAM 配置](../../deploy/helm/flowgent/values-shared-iam.yaml)
 
-当 AuthGuard 与 Flowgent 位于不同 Namespace 时，Flowgent Namespace **MUST** 通过
-Gateway API `ReferenceGrant` 显式允许 AuthGuard `SecurityPolicy` 选择受保护的
-`HTTPRoute`。E2E 拓扑把 AuthGuard 作为独立 Release 部署到
-`e2e-flowgent-authguard-system`，只把 Adapter Secret 同步到 Flowgent Namespace，
-并让同源 Hosted Login 与账户安全页面继续位于 Gateway 后。生产 Chart 也可通过
-`authguard-middleware.enabled` 选择由 Umbrella Chart 管理 AuthGuard 依赖。
+## 部署
 
-LDAP Discovery、GitHub Login、Hosted Login、Principal 生命周期、Role、Policy 与
-授权审计均在 AuthGuard 中配置和运维。Flowgent Helm Chart 只负责是否部署 AuthGuard
-依赖，并提供 Adapter Resource Mapping 与 SDK 验签密钥环境变量。
+- 提供 cert-manager、Gateway API 和 Envoy Gateway 控制器。可用 `global.pki.issuerRef` 复用平台签发者，也可通过 `authguard.integration.pki.issuerRef` 设置 Flowgent 专用签发者。随应用部署时可由 AuthGuard 创建私有 CA 并签发 Flowgent 证书。新建网关时，先应用 Chart 的 PKI 资源并等待证书签发，再安装工作负载。
+- 在 `authguard.integration` 填写 Application ID、HTTPS issuer、精确主机名与网关。随应用部署示例使用 `flowgent.wl4g.com`。更换域名时同步更新 issuer、OIDC 回调、Application 主机名与允许返回的 URI。提供 canonical JWKS ConfigMap，并在环境配置中启用实际所需的认证提供方。
+- 分建 AuthN 和 AuthZ 的 Secret，每个 Secret 提供独立的 `env`。AuthN 使用其 canonical 签名私钥和提供方凭据。AuthZ 使用管理 API 凭据、canonical 公钥、作用域 HMAC 和重签名私钥。Flowgent 的校验 Secret 只提供作用域 HMAC 和 Base64 编码的重签名 PEM 公钥。使用 gRPC 解析作用域令牌时，为业务 Pod 配置 AuthZ CA。
+- 共用 IAM 时，由管理员注册 Application、OIDC 客户端和策略绑定，并确认 SecurityPolicy 选中 Flowgent 的 API HTTPRoute。跨命名空间选择路由时，通过 `gateway.policyNamespace` 创建相应 ReferenceGrant。HTTPS 监听器需允许 Flowgent 的命名空间。不同源部署可通过 `authguard.integration.remoteBackends` 接入管理员批准的 Web、AuthN 和 AuthZ 后端，并协调 TLS 信任与跨命名空间授权。
 
-当前锁定的中间件是 `oci://ghcr.io/wl4g` 下的 `authguard-charts` 2.3.7。
-元数据采用 v2 的 `bizApp`、`federation` 和结构化 `standalone` 能力字段。
-用户认证仪式只建立 AS Session；业务 Token 与浏览器 Cookie 统一通过原生
-Authorization Code + S256 PKCE 签发。本地 E2E 在 localhost Gateway 同源注册
-`flowgent` 公共客户端；生产环境必须使用实际 HTTPS Issuer
-`https://flowgent.wl4g.com` 与精确的回调 URI。
+## 请求与会话
 
-React 宿主按需从同源 `/auth/assets/authguard-remoteEntry.js` 加载 ESM Remote。
-业务侧栏与账户菜单都进入 `/access-management/*`，保留宿主 Header，由 Remote
-拥有管理侧栏。三个独立菜单组件同步七种 Remote 语言及亮色、暗色、系统主题；
-业务文案目前提供中英文，其他语言回退到英文。返回操作恢复原业务 URL，直接深链
-默认返回 `/dashboard`；加载失败也保留返回入口。管理 API 使用 Chart 提供的
-`/auth/management/api/*` 路由和 Remote 的显式凭据契约，宿主不把共享服务 Token
-写进前端包或浏览器存储；账户安全页面使用当前用户 Session。
+Go SDK 使用 `ForApplication` 校验 AuthZ 重签名令牌，将令牌主体与签名作用域绑定，并核对 HTTP 方法及路径。策略使用 `urn:iam:prod:flowgent:flowgent-api:api/v1/*/graphs/**` 这样的 URN。图列表使用 `GET /api/v1/{namespace}/graphs`，其中 `graphs` 可作为 AuthGuard 行过滤键。通过 AuthGuard 管理 API 发布路由策略和 RoleBinding。Flowgent 将有效授权路径编译成参数绑定的 SQL 条件。公网 API 通过网关进入受保护的 :9999 端口，:9990 专供受信任的控制面。受保护的 A2A 入口为 `/api/v1/<namespace>/a2a`，使用独立的 `a2a` 资源类型，RPC 请求体的命名空间也必须在签名范围内。
 
-
-OCI Chart Manifest 摘要为
-`sha256:4cc812ef105f7f5220b55f53dd9668996c5390fce457325ded5a00a8d2a27da9`；
-入库 tgz 的 SHA-256 为
-`d47682652c94dd1d5ad63edd880a9fbce758c43fb0f74d5ed009a99574b25895`，与上游
-v2.3.7 GitHub Release 附件一致。
+同一 Web 镜像从 `/runtime-config.json` 读取集成开关。IAM 模式下按需加载访问管理、员工 Profile 和偏好菜单。切换页面时保留 Flowgent 顶栏。同源时 AuthGuard 完成 Authorization Code + S256 PKCE 并设置 HttpOnly Cookie。不同源时，为 Flowgent 注册 `browser_session: false` 的公共客户端，添加 `openid profile api` 作用域及精确的 `/authguard/oidc/callback` HTTPS 回调。Flowgent 将业务令牌保存在内存，提供给本应用的网关及嵌入页面。退出先清除本地会话，使用 issuer 公布的退出端点，或在下一次登录时要求重新认证。
 
 [English](authguard-integration.md)

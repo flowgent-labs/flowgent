@@ -62,6 +62,7 @@ var resourcePathsByTable = map[string][]FlowgentResourcePath{
 		),
 	},
 	"orh_agent_graph": {
+		ResourcePath(LiteralResource("graphs"), ColumnResource(`"name"`)),
 		ResourcePath(LiteralResource("agent-graphs"), ColumnResource(`"name"`)),
 		ResourcePath(LiteralResource("skills"), ColumnResource(`"name"`)),
 		ResourcePath(LiteralResource("agent-graphs"), LiteralResource("watch"), ColumnResource(`"name"`)),

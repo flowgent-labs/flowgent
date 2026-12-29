@@ -1,0 +1,101 @@
+authguard:
+  integration:
+    enabled: true
+    applicationId: flowgent
+    issuer: https://flowgent.wl4g.com
+    hostnames: [flowgent.wl4g.com]
+    gateway:
+      name: flowgent-authguard
+    scope:
+      existingSecret: flowgent-authguard-verifier
+      grpcTarget: 'authguard.{{ .Release.Namespace }}.svc:8081'
+      grpcCASecret: authguard-authz-tls
+  server:
+    enabled: true
+    fullnameOverride: authguard
+    certmanager:
+      enabled: false # Reuse the platform's cert-manager controller.
+    jaeger:
+      enabled: false # Flowgent already deploys its tracing stack.
+    secrets:
+      kubernetes:
+        authnSecretName: authguard-authn-secrets
+        authzSecretName: authguard-authz-secrets
+    envoy_gateway:
+      enabled: false # Reuse the platform's Envoy Gateway controller.
+      ext_authz:
+        gateway:
+          name: flowgent-authguard
+          className: flowgent-authguard
+        authnRoute:
+          hostnames: [flowgent.wl4g.com]
+    authguard:
+      backend-apps:
+        flowgent:
+          hosts: [flowgent.wl4g.com]
+          display_name: Flowgent
+          logo: /auth/assets/themes/custom/flowgent.svg
+          theme:
+            id: flowgent
+            stylesheet: /auth/assets/themes/custom/flowgent.css
+          return_uris: [https://flowgent.wl4g.com/**]
+      authn:
+        enabled: true
+        # Supply the canonical public JWKS ConfigMap in the deployment overlay.
+        canonical_jwt:
+          local_jwks:
+            existing_config_map: ""
+      web:
+        enabled: true
+      authz:
+        enabled: true
+      authguard-config: |
+        server:
+          authn:
+            service_name: authguard-authn
+            api_http_bind: "0.0.0.0:8082"
+          authz:
+            service_name: authguard-authz
+            api_http_bind: "0.0.0.0:9090"
+            ext_auth_grpc_bind: "0.0.0.0:8080"
+            scope_grpc_bind: "0.0.0.0:8081"
+            api_key: "${AG_AUTHZ_API_KEY}"
+          tls:
+            certificate_base64: "${AG_RUNTIME_TLS_CERTIFICATE_BASE64}"
+            private_key_base64: "${AG_RUNTIME_TLS_PRIVATE_KEY_BASE64}"
+        storage:
+          provider: Postgres
+          postgres:
+            url: {{ printf "postgresql://%s:5432/%s?sslmode=verify-full&sslrootcert=/tmp/authguard-ca.crt" (include "authguard.postgresqlFullname" .) .Values.postgresql.auth.database | quote }}
+            username: {{ .Values.postgresql.auth.username | quote }}
+        cache:
+          provider: Redis
+          redis:
+            nodes: [{{ printf "rediss://%s:6379" (include "authguard.redisFullname" .) | quote }}]
+        authn:
+          canonical:
+            token:
+              issuer: https://flowgent.wl4g.com
+              audience: authguard
+              partition: prod
+              private_key_base64: "${AG_AUTHN_CANONICAL_TOKEN_PRIVATE_KEY_BASE64}"
+          resign:
+            enabled: true
+            private_key_base64: "${AG_AUTHN_RESIGN_PRIVATE_KEY_BASE64}"
+          standalone:
+            oidc_server:
+              enabled: true
+              clients:
+                flowgent:
+                  grant_types: [authorization_code]
+                  token_endpoint_auth_method: none
+                  browser_session: true
+                  redirect_uris: [https://flowgent.wl4g.com/auth/oidc/callback]
+                  scopes: [openid, profile, api]
+        authz:
+          policy:
+            enabled: true
+            environment: prod
+            public_key_base64: "${AG_AUTHZ_CANONICAL_TOKEN_PUBLIC_KEY_BASE64}"
+          scope_delivery:
+            direct_context_hmac_key: "${AG_AUTHZ_SCOPE_HMAC_KEY}"

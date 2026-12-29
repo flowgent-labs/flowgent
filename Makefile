@@ -193,18 +193,16 @@ test-e2e-runner:
 	@_rendered="$$(mktemp)"; \
 	trap 'rm -f "$$_rendered"' EXIT; \
 	helm template flowgent deploy/helm/flowgent > "$$_rendered"; \
-	if grep -q '^# Source: flowgent-charts/charts/authguard-middleware/' "$$_rendered" || \
+	if grep -q '^# Source: flowgent-charts/charts/authguard/charts/server/' "$$_rendered" || \
 	   grep -q '^[[:space:]]*- name: AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY' "$$_rendered"; then \
-		echo "ERROR: authguard-middleware.enabled=false rendered AuthGuard runtime resources"; exit 1; \
+		echo "ERROR: standalone mode rendered AuthGuard runtime resources"; exit 1; \
 	fi
 	@_rendered="$$(mktemp)"; \
 	trap 'rm -f "$$_rendered"' EXIT; \
 	helm template e2e-flowgent deploy/helm/flowgent \
 	  --set a2a.enabled=true \
-	  --set authguard-middleware.enabled=true \
-	  --set authguard-middleware.envoy_gateway.ext_authz.authguardRoute.backend.name=e2e-flowgent-apiserver \
-	  --set authguard-middleware.adapter.existingSecret=e2e-flowgent-authguard-context > "$$_rendered"; \
-	grep -q '^# Source: flowgent-charts/charts/authguard-middleware/' "$$_rendered"; \
+	  -f deploy/helm/flowgent/values-bundled-iam.yaml > "$$_rendered"; \
+	grep -q '^# Source: flowgent-charts/charts/authguard/charts/server/' "$$_rendered"; \
 	[ "$$(grep -c '^[[:space:]]*- name: AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY' "$$_rendered")" -eq 2 ]; \
 	grep -q 'api_server_url: "http://e2e-flowgent-apiserver:9990"' "$$_rendered"; \
 	grep -A1 '^[[:space:]]*- name: e2e-flowgent-apiserver$$' "$$_rendered" | grep -q 'port: 9999'

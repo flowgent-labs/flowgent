@@ -1,13 +1,18 @@
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { AppShell } from './shell'
 import { AuthGuardAccessPage } from './authguard-access'
 import { useAppStore } from './store'
 
+vi.mock('./authguard-runtime', () => ({
+  loadAuthGuardModule: () => import('../test/authguard-remote'),
+}))
+
 afterEach(() => {
   useAppStore.setState({
+    authGuardEnabled: false,
     authGuard: {
       principalId: '',
       displayName: '',
@@ -20,6 +25,7 @@ afterEach(() => {
 describe('AppShell account experience', () => {
   it('keeps the branded header and restores the workspace after Access Management', async () => {
     useAppStore.setState({
+      authGuardEnabled: true,
       authGuard: {
         principalId: 'P_admin',
         displayName: 'Flowgent Admin',

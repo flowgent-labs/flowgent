@@ -47,6 +47,9 @@ type FlowgentApiServer struct {
 // NewFlowgentApiServer initializes the store, loads graphs from DB, creates
 // all handlers, and registers REST routes. It does not start listening.
 func NewFlowgentApiServer(cfg *config.FlowgentConfig) (*FlowgentApiServer, error) {
+	if (cfg.Server.TLSCertFile == "") != (cfg.Server.TLSKeyFile == "") {
+		return nil, fmt.Errorf("server.tls_cert_file and server.tls_key_file must be configured together")
+	}
 	slog.Info("Flowgent API Server — sole DB client, RESTful CRUD only")
 	config.LogConfig(cfg)
 
@@ -224,7 +227,7 @@ func (s *FlowgentApiServer) Start(ctx context.Context) error {
 	}
 	go func() {
 		slog.Info("REST API server", "addr", s.restServer.Addr)
-		if err := s.restServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := ListenAndServeREST(s.restServer, s.cfg.Server); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("REST server: %v", err)
 		}
 	}()

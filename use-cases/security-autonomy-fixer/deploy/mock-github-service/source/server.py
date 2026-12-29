@@ -2,6 +2,7 @@
 
 import json
 import secrets
+import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -86,4 +87,8 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
-ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+server = ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
+tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls_context.load_cert_chain("/etc/mock-github-tls/tls.crt", "/etc/mock-github-tls/tls.key")
+server.socket = tls_context.wrap_socket(server.socket, server_side=True)
+server.serve_forever()

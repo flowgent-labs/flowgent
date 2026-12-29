@@ -49,6 +49,7 @@ func TestOpenAPIUsesCanonicalResourceContracts(t *testing.T) {
 	}
 	required := []string{
 		"/{namespace}/agent-graphs",
+		"/{namespace}/graphs",
 		"/{namespace}/graph-runs/{graph_run_id}/node-runs",
 		"/{namespace}/graph-runs/{graph_run_id}/approvals/{approval_id}/{decision}",
 		"/{namespace}/agents",

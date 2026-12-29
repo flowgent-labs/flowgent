@@ -49,6 +49,8 @@ type A2AConfig struct {
 }
 
 type ServerConfig struct {
+	TLSCertFile     string `json:"tls_cert_file" yaml:"tls_cert_file"`
+	TLSKeyFile      string `json:"tls_key_file" yaml:"tls_key_file"`
 	Host            string `json:"host" yaml:"host"`
 	Port            int    `json:"port" yaml:"port"`
 	InternalPort    int    `json:"internal_port" yaml:"internal_port"`
@@ -110,11 +112,12 @@ type LoggingConfig struct {
 // by the AuthGuard Go adapter SDK. Authentication, identity federation, policy
 // evaluation, and credential lifecycle are owned by AuthGuard.
 type AuthGuardAdapterConfig struct {
-	Enabled   bool   `json:"enabled" yaml:"enabled"`
-	Partition string `json:"partition" yaml:"partition"`
-	Service   string `json:"service" yaml:"service"`
-	Region    string `json:"region" yaml:"region"`
-	Tenant    string `json:"tenant" yaml:"tenant"`
+	ApplicationID string `json:"application_id" yaml:"application_id"`
+	Enabled       bool   `json:"enabled" yaml:"enabled"`
+	Partition     string `json:"partition" yaml:"partition"`
+	Service       string `json:"service" yaml:"service"`
+	Region        string `json:"region" yaml:"region"`
+	Tenant        string `json:"tenant" yaml:"tenant"`
 }
 
 // ─── Cache ───────────────────────────────────────────────────

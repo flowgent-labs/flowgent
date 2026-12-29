@@ -1,14 +1,27 @@
 import { Component, lazy, Suspense, type ReactNode } from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { Navigate, useLocation, useNavigate } from 'react-router-dom'
 import type { authguard_remote_props, authguard_ui_props } from 'authguard/AccessManagement'
 import { LoadingState } from '../shared/components/ui'
 import { useAppStore, type Locale } from './store'
+import { loadAuthGuardModule } from './authguard-runtime'
 
-const AccessManagement = lazy(() => import('authguard/AccessManagement'))
+const AccessManagement = lazy(() =>
+  loadAuthGuardModule<typeof import('authguard/AccessManagement')>('AccessManagement'),
+)
+const Profile = lazy(() => loadAuthGuardModule<typeof import('authguard/Profile')>('Profile'))
 export const AuthGuardMenus = {
-  language: lazy(() => import('authguard/LanguageMenuItem')),
-  theme: lazy(() => import('authguard/ThemeMenuItem')),
-  access: lazy(() => import('authguard/AccessManagementMenuItem')),
+  language: lazy(() =>
+    loadAuthGuardModule<typeof import('authguard/LanguageMenuItem')>('LanguageMenuItem'),
+  ),
+  theme: lazy(() => loadAuthGuardModule<typeof import('authguard/ThemeMenuItem')>('ThemeMenuItem')),
+  access: lazy(() =>
+    loadAuthGuardModule<typeof import('authguard/AccessManagementMenuItem')>(
+      'AccessManagementMenuItem',
+    ),
+  ),
+  profile: lazy(() =>
+    loadAuthGuardModule<typeof import('authguard/ProfileMenuItem')>('ProfileMenuItem'),
+  ),
 }
 
 const locales: Record<Locale, NonNullable<authguard_ui_props['authguard_locale']>> = {
@@ -37,23 +50,30 @@ export function useAuthGuardPreferences(): authguard_ui_props {
 export function useAccessNavigation() {
   const location = useLocation()
   const navigate = useNavigate()
-  const active = location.pathname.startsWith('/access-management')
+  const enabled = useAppStore((state) => state.authGuardEnabled)
+  const remotePath = (path: string) =>
+    path === '/employee-profile' ||
+    path === '/access-management' ||
+    path.startsWith('/access-management/')
+  const active = enabled && remotePath(location.pathname)
   const previous = (location.state as { returnTo?: unknown } | null)?.returnTo
   const returnTo =
     typeof previous === 'string' &&
     previous.startsWith('/') &&
     !previous.startsWith('//') &&
-    !previous.startsWith('/access-management')
+    !remotePath(previous)
       ? previous
       : '/dashboard'
+  const enter = (path: string) =>
+    navigate(path, {
+      state: {
+        returnTo: active ? returnTo : location.pathname + location.search + location.hash,
+      },
+    })
   return {
     active,
-    enter: () =>
-      navigate('/access-management', {
-        state: {
-          returnTo: active ? returnTo : location.pathname + location.search + location.hash,
-        },
-      }),
+    enter: () => enter('/access-management'),
+    profile: () => enter('/employee-profile'),
     leave: () => navigate(returnTo),
   }
 }
@@ -80,14 +100,21 @@ export class AuthGuardBoundary extends Component<
   }
 }
 
-export function AuthGuardAccessPage() {
+export function AuthGuardAccessPage({ profile = false }: { profile?: boolean }) {
   const preferences = useAuthGuardPreferences()
   const { leave } = useAccessNavigation()
-  const props: authguard_remote_props = { ...preferences, authguard_on_return: leave }
+  const enabled = useAppStore((state) => state.authGuardEnabled)
+  const token = useAppStore((state) => state.authGuardAccessToken)
+  if (!enabled) return <Navigate to="/dashboard" replace />
+  const props: authguard_remote_props = {
+    ...preferences,
+    authguard_on_return: leave,
+    authguard_access_token: token || undefined,
+  }
   return (
     <AuthGuardBoundary onReturn={leave}>
       <Suspense fallback={<LoadingState rows={6} />}>
-        <AccessManagement {...props} />
+        {profile ? <Profile {...props} /> : <AccessManagement {...props} />}
       </Suspense>
     </AuthGuardBoundary>
   )

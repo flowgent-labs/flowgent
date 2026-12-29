@@ -1,6 +1,6 @@
 dependencies:
-- name: authguard-charts
-  repository: oci://ghcr.io/wl4g
-  version: 2.3.7
-digest: sha256:c91781af3eca6e7fbb9051a28eb04efe4a554bf872c8aa1de630431c70944fa3
-generated: "2026-12-05T11:39:53.597019+08:00"
+- name: authguard
+  repository: file://../authguard-server
+  version: 0.1.0
+digest: sha256:2eee9940885917e800b43ce8220361f44b7a06ea3ca13822f07210b360114db6
+generated: "2026-12-28T21:18:14.111351+08:00"

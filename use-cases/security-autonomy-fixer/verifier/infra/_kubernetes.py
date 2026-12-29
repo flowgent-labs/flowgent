@@ -123,12 +123,12 @@ class KubernetesImageRuntime:
             print(
                 "Flowgent/AuthGuard manual access is ready (Ctrl-C only closes tunnels):"
             )
-            print(f"  UI and Gateway:  http://127.0.0.1:{config.LOCAL_GATEWAY_PORT}")
+            print(f"  UI and Gateway:  https://localhost:{config.LOCAL_GATEWAY_PORT}")
             print(f"  Internal API:    http://127.0.0.1:{config.LOCAL_API_PORT}")
-            print(f"  AuthN:           http://127.0.0.1:{config.LOCAL_AUTHN_PORT}")
-            print(f"  AuthN management:http://127.0.0.1:{config.LOCAL_AUTHN_MGMT_PORT}")
-            print(f"  AuthZ API:       http://127.0.0.1:{config.LOCAL_AUTHZ_API_PORT}")
-            print(f"  AuthZ management:http://127.0.0.1:{config.LOCAL_AUTHZ_MGMT_PORT}")
+            print(f"  AuthN:           https://127.0.0.1:{config.LOCAL_AUTHN_PORT}")
+            print(f"  AuthN management:https://127.0.0.1:{config.LOCAL_AUTHN_MGMT_PORT}")
+            print(f"  AuthZ API:       https://127.0.0.1:{config.LOCAL_AUTHZ_API_PORT}")
+            print(f"  AuthZ management:https://127.0.0.1:{config.LOCAL_AUTHZ_MGMT_PORT}")
             while True:
                 time.sleep(1)
         except KeyboardInterrupt:

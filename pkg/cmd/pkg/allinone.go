@@ -78,6 +78,14 @@ func startAllInOne(cfgPath string) error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	if svcCfg.Server.TLSCertFile != "" || svcCfg.Server.TLSKeyFile != "" {
+		if svcCfg.Server.TLSCertFile == "" || svcCfg.Server.TLSKeyFile == "" {
+			return fmt.Errorf("server.tls_cert_file and server.tls_key_file must be configured together")
+		}
+		if svcCfg.Server.InternalPort <= 0 {
+			return fmt.Errorf("server.internal_port is required for all-in-one with REST TLS")
+		}
+	}
 	config.LogConfig(svcCfg)
 	defer startOTELTracing(svcCfg, "flowgent-jobmanager")()
 	logger := utils.NewLogger(svcCfg.Logging.Mode, svcCfg.Logging.Level)
@@ -302,7 +310,9 @@ func startRESTServer(state *allInOneState, agentGraphs []entities.AgentGraph,
 	}
 	go func() {
 		slog.Info("REST API server", "addr", restAddr)
-		_ = restSrv.ListenAndServe()
+		if err := api.ListenAndServeREST(restSrv, state.cfg.Server); err != nil && err != http.ErrServerClosed {
+			slog.Error("REST API listener failed", "error", err)
+		}
 	}()
 	servers := &allInOneRESTServers{external: restSrv}
 	if state.cfg.Server.InternalPort > 0 {

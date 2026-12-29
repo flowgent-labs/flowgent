@@ -86,7 +86,9 @@ class EnvoyGatewayManifestNormalizer:
                 kubernetes.setdefault("envoyDeployment", {})["name"] = (
                     self.data_plane_name
                 )
-                kubernetes.setdefault("envoyService", {})["name"] = self.data_plane_name
+                kubernetes.setdefault("envoyService", {}).update(
+                    name=self.data_plane_name, type="NodePort"
+                )
             self._normalize_namespaced_names(document)
             self._normalize_cluster_rbac(document)
             rendered.append(yaml.safe_dump(document, sort_keys=False).rstrip())

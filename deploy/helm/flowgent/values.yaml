@@ -25,6 +25,7 @@ application:
 postgresql:
   enabled: true
   containerImage: registry.cn-shenzhen.aliyuncs.com/wl4g/pgvector_pgvector:pg16
+  probeTimeoutSeconds: 1
   name: ""
   namespace: ""
   labels: {}
@@ -330,12 +331,13 @@ runtime:
       mode: JSON
       level: DEBUG
     authguard_adapter:
-      {{- $middleware := index .Values "authguard-middleware" }}
-      enabled: {{ or $middleware.enabled $middleware.adapter.enabled }}
-      partition: {{ $middleware.adapter.resource.partition | quote }}
-      service: {{ $middleware.adapter.resource.service | quote }}
-      region: {{ $middleware.adapter.resource.region | quote }}
-      tenant: {{ $middleware.adapter.resource.tenant | quote }}
+      {{- $integration := .Values.authguard.integration }}
+      enabled: {{ $integration.enabled }}
+      application_id: {{ $integration.applicationId | quote }}
+      partition: {{ $integration.resource.partition | quote }}
+      service: {{ $integration.resource.service | quote }}
+      region: {{ $integration.resource.region | quote }}
+      tenant: {{ $integration.resource.tenant | quote }}
     cache:
       provider: {{ .Values.cache.provider | quote }}
       redis:
@@ -638,72 +640,36 @@ runtime:
       #     mappings:
       #       - key: apikey
       #         env: DEEPSEEK_APIKEY
-# ───────────────────────────────────────────────────────────────
-# AuthGuard — opt-in enterprise authentication and authorization middleware.
-# Keep enabled=false for ordinary Flowgent releases. Deploy the middleware as a
-# separately managed release with application.enabled=false, or enable both in
-# one designated E2E release. adapter.enabled lets an ordinary Flowgent release
-# consume signed access context from that separate release without owning it.
-# When both flags are false, repositories use the no-op FlowgentSqlScope.
-# ───────────────────────────────────────────────────────────────
-authguard-middleware:
-  nameOverride: authguard-middleware
-  enabled: false
-  theme:
-    files: files/authguard-theme/*
-  adapter:
+# ── AuthGuard deployment and business integration gates
+authguard:
+  server:
     enabled: false
-    existingSecret: ""           # key must contain a random value of at least 32 bytes
-    hmacKey: AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY
+  integration:
+    enabled: false
+    applicationId: ""
+    issuer: ""
+    hostnames: []
+    gateway:
+      name: ""
+      namespace: ""
+      # Namespace of the shared AuthGuard SecurityPolicy, if different.
+      policyNamespace: ""
+    # Optional protected platform backends for remotes on a separate IAM origin.
+    # Each backend ref can name a Service or an operator-managed HTTPS proxy.
+    remoteBackends: {}
+    pki:
+      issuerRef: {}
+    scope:
+      existingSecret: ""
+      hmacKey: AUTHGUARD_ACCESS_CONTEXT_HMAC_KEY
+      tokenPublicKey: AUTHGUARD_TOKEN_PUBLIC_KEY_BASE64
+      grpcTarget: ""
+      grpcCASecret: ""
     resource:
       partition: prod
       service: flowgent
       region: global
       tenant: example-corp
-  envoy_gateway:
-    enabled: true
-    nameOverride: flowgent-envoy-gateway
-    ext_authz:
-      enabled: true
-      gateway:
-        create: true
-        name: flowgent-authguard
-        className: flowgent-authguard
-        controllerName: gateway.envoyproxy.io/gatewayclass-controller
-      authguardRoute:
-        enabled: true
-        name: flowgent-api
-        hostnames: [flowgent.wl4g.com]
-        path: /api/
-        backend:
-          name: flowgent-apiserver
-          port: 9999
-      authnRoute:
-        enabled: true
-        name: flowgent-authn
-        hostnames: [flowgent.wl4g.com]
-  authguard:
-    authn:
-      enabled: true
-      applications:
-        flowgent:
-          hosts: [flowgent.wl4g.com]
-          displayName: Flowgent
-          logo: /auth/assets/themes/custom/flowgent.svg
-          theme:
-            id: flowgent
-            stylesheet: /auth/assets/themes/custom/flowgent.css
-          returnUris: [https://flowgent.wl4g.com/**]
-    web:
-      enabled: true
-      route:
-        enabled: true
-        hostnames: [flowgent.wl4g.com]
-        console:
-          enabled: false
-          hostnames: []
-    authz:
-      enabled: true
 
 # Prometheus: disable when using an external collector.
 prometheus:

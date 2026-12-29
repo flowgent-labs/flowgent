@@ -51,9 +51,9 @@ class GitHubWorkflowContractTests(unittest.TestCase):
     def test_authguard_runtime_and_web_match_the_locked_chart_release(self):
         import yaml
 
-        chart = yaml.safe_load((ROOT / "deploy/helm/flowgent/Chart.yaml").read_text())
+        chart = yaml.safe_load((ROOT / "deploy/helm/authguard-server/Chart.yaml").read_text())
         version = next(dependency["version"] for dependency in chart["dependencies"]
-                       if dependency["alias"] == "authguard-middleware")
+                       if dependency["alias"] == "server")
         for image in ("authguard", "authguard-web"):
             self.assertTrue(E2EImagesDefinitions.MATRIX[image][0].endswith(":" + version))
             self.assertTrue(E2EImagesDefinitions.MATRIX[image][1].endswith(":" + version))
@@ -368,7 +368,7 @@ class RuntimeDetectionTests(unittest.TestCase):
                 self.subTest(environment=environment), tempfile.TemporaryDirectory() as state,
                 patch.dict(os.environ, environment, clear=True),
                 patch.object(docker, "STATE_DIR", Path(state)),
-                patch.object(auth.AuthGuardRuntime, "_session_key_and_jwks", return_value=("fixture", {})),
+                patch.object(docker.FlowgentDockerDeployment, "_authguard_environment", side_effect=lambda env, persisted: env | persisted),
             ):
                 deployer = object.__new__(docker.FlowgentDockerDeployment)
                 values = deployer._compose_environment()
@@ -702,7 +702,7 @@ class ComponentRenderingTests(unittest.TestCase):
         from verifier.infra._authguard import AuthGuardRuntime
 
         registration = AuthGuardRuntime.application_registration()
-        for uri in registration["returnUris"]:
+        for uri in registration["return_uris"]:
             self.assertIn(urlsplit(uri).hostname, registration["hosts"])
         for uri in (registration["logo"], registration["theme"]["stylesheet"]):
             self.assertTrue(
@@ -744,7 +744,14 @@ class ComponentRenderingTests(unittest.TestCase):
             llm.MockLLMRuntime.deploy()
             sonar.SonarQubeRuntime.kubernetes_up()
             notification.MockNotificationDeployment.deploy("e2e-test-notifications")
-            github.MockGitHubDeployment.deploy("e2e-test-github")
+            with patch.object(
+                E2EKubernetesDeployer, "command"
+            ) as mock_certificate_wait:
+                github.MockGitHubDeployment.deploy("e2e-test-github")
+            mock_certificate_wait.assert_called_once()
+            self.assertIn(
+                "certificate/mock-github-tls", mock_certificate_wait.call_args.args[0]
+            )
             ldap.LDAPDeployment.deploy("e2e-test-authguard", "fixture-config")
         for document in captured:
             if document.get("kind") == "List":
@@ -755,6 +762,18 @@ class ComponentRenderingTests(unittest.TestCase):
         by_name = {(doc["kind"], doc["metadata"]["name"]): doc for doc in resources}
         authguard = importlib.import_module("verifier.infra._authguard")
         self.assertIn(("Service", authguard.LDAP_NAME), by_name)
+        mock_certificate = by_name[("Certificate", "mock-github-tls")]["spec"]
+        self.assertEqual(
+            mock_certificate["dnsNames"],
+            ["mock-github.e2e-test-github.svc.cluster.local"],
+        )
+        mock_volumes = by_name[("Deployment", "mock-github")]["spec"]["template"][
+            "spec"
+        ]["volumes"]
+        self.assertIn(
+            {"name": "tls", "secret": {"secretName": mock_certificate["secretName"]}},
+            mock_volumes,
+        )
         for key in [
             ("StatefulSet", "pgvector"),
             ("StatefulSet", "sonarqube-postgres"),

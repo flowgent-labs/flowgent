@@ -1,0 +1,20 @@
+authguard:
+  server:
+    enabled: false
+  integration:
+    enabled: true
+    # Supply these from the shared IAM operator for each environment.
+    applicationId: ""
+    issuer: ""
+    hostnames: []
+    gateway:
+      name: ""
+      namespace: ""
+      policyNamespace: ""
+    remoteBackends: {}
+    # For a separate issuer, supply web, authn and authz backendRefs with
+    # name, port and optional namespace/group/kind in an environment overlay.
+    pki:
+      issuerRef: {}
+    scope:
+      existingSecret: ""

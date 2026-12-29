@@ -39,7 +39,10 @@ Namespace: {{ .Release.Namespace }}
 {{- end }}
 {{- if .Values.web.enabled }}
   Web              — {{ .Values.web.replicas }} replicas, {{ .Values.web.service.type | default "ClusterIP" }}, :{{ .Values.web.service.port }}
-{{- if .Values.web.route.enabled }}
+{{- if .Values.authguard.integration.enabled }}
+  Web Gateway      — HTTPS for {{ join ", " .Values.authguard.integration.hostnames }}
+  OIDC issuer      — {{ .Values.authguard.integration.issuer }}
+{{- else if .Values.web.route.enabled }}
   Web Gateway      — shared-origin route{{ with .Values.web.route.hostnames }} for {{ join ", " . }}{{ end }}
   Hosted Login     — <scheme>://<configured-host>/auth/login
 {{- end }}
@@ -52,6 +55,12 @@ Namespace: {{ .Release.Namespace }}
 
 ━━━ Quick Checks ━━━
   kubectl get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+{{- if .Values.authguard.integration.enabled }}
+  curl --cacert <flowgent-backend-ca.pem> https://{{ include "flowgent.fullname" . }}-apiserver.{{ .Release.Namespace }}.svc:{{ .Values.apiserver.service.restPort }}/_/healthz
+{{- if .Values.web.enabled }}
+  curl https://<flowgent-host>/healthz
+{{- end }}
+{{- else }}
   curl http://{{ include "flowgent.fullname" . }}-apiserver:{{ .Values.apiserver.service.restPort }}/_/healthz
 {{- if .Values.web.enabled }}
 {{- if .Values.web.route.enabled }}
@@ -61,6 +70,7 @@ Namespace: {{ .Release.Namespace }}
   curl http://<node-ip>:{{ .Values.web.service.nodePort }}/healthz
 {{- else }}
   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "flowgent.fullname" . }}-web 8080:{{ .Values.web.service.port }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

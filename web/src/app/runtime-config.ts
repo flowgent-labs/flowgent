@@ -8,18 +8,40 @@ export type RuntimeConfigRequest = (
 ) => Promise<Response>
 
 interface RuntimeConfig {
+  authguardEnabled: boolean
+  authguardIssuer: string
+  authguardApplicationId: string
   defaultNamespace: string
 }
 
 function parseRuntimeConfig(value: unknown): RuntimeConfig {
-  const defaultNamespace =
-    typeof value === 'object' && value !== null && 'defaultNamespace' in value
-      ? value.defaultNamespace
-      : undefined
-  if (typeof defaultNamespace !== 'string' || !defaultNamespace.trim()) {
+  if (
+    typeof value !== 'object' ||
+    value === null ||
+    !('defaultNamespace' in value) ||
+    typeof value.defaultNamespace !== 'string' ||
+    !value.defaultNamespace.trim()
+  ) {
     throw new Error('Flowgent runtime config has no defaultNamespace')
   }
-  return { defaultNamespace: defaultNamespace.trim() }
+  const authguardEnabled = 'authguardEnabled' in value && value.authguardEnabled === true
+  const authguardIssuer =
+    'authguardIssuer' in value && typeof value.authguardIssuer === 'string'
+      ? value.authguardIssuer
+      : ''
+  const authguardApplicationId =
+    'authguardApplicationId' in value && typeof value.authguardApplicationId === 'string'
+      ? value.authguardApplicationId
+      : ''
+  if (authguardEnabled && (!authguardIssuer || !authguardApplicationId)) {
+    throw new Error('Flowgent runtime config requires the AuthGuard issuer and Application ID')
+  }
+  return {
+    defaultNamespace: value.defaultNamespace.trim(),
+    authguardEnabled,
+    authguardIssuer,
+    authguardApplicationId,
+  }
 }
 
 export async function applyRuntimeConfig(request: RuntimeConfigRequest) {
@@ -33,4 +55,6 @@ export async function applyRuntimeConfig(request: RuntimeConfigRequest) {
   }
   const config = parseRuntimeConfig(await response.json())
   useAppStore.getState().setRuntimeNamespace(config.defaultNamespace)
+  useAppStore.setState({ authGuardEnabled: config.authguardEnabled })
+  return config
 }

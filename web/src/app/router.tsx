@@ -76,6 +76,7 @@ export const router = createBrowserRouter([
       { index: true, element: <Navigate to="/dashboard" replace /> },
       { path: 'dashboard', element: page(<DashboardPage />) },
       { path: 'access-management/*', element: <AuthGuardAccessPage /> },
+      { path: 'employee-profile', element: <AuthGuardAccessPage profile /> },
       { path: 'agent-graphs', element: page(<AgentGraphsPage />) },
       { path: 'agent-graphs/new', element: page(<AgentGraphEditorPage />) },
       { path: 'graph-runs', element: page(<GraphRunsPage />) },

@@ -93,6 +93,14 @@ class E2ES46HostedLoginVerifier(BrowserConsoleVerifier, BaseVerifier):
                 "Profile preference remotes unexpectedly fetched a session"
             )
         self.screenshot("UI-46", "real federated profile preferences")
+        original = page.url
+        page.get_by_test_id("account-menu-trigger").click()
+        page.get_by_test_id("authguard-menu-profile").click()
+        expect(page.get_by_test_id("profile-page")).to_be_visible(timeout=20_000)
+        expect(page.locator(".utility-bar")).to_have_count(1)
+        page.get_by_test_id("authguard-return").click()
+        expect(page).to_have_url(original)
+
 
     def _management(self) -> None:
         page = self.browser_page

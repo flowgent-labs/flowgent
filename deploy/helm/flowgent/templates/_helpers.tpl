@@ -66,16 +66,58 @@ app.kubernetes.io/instance: {{ .Release.Name }}
       key: {{ .Values.notifier.secretEncryption.keyName | quote }}
 {{- end }}
 
-{{/* Shared HMAC verifier for contexts produced by the AuthGuard edge. */}}
+{{/* AuthGuard SDK checks both the signed scope and the re-signed audience token. */}}
 {{- define "flowgent.authguardAdapterEnv" -}}
-{{- $middleware := index .Values "authguard-middleware" -}}
-{{- if or $middleware.enabled $middleware.adapter.enabled }}
+{{- if .Values.authguard.integration.enabled }}
+{{- $scope := .Values.authguard.integration.scope }}
+{{- $secret := required "authguard.integration.scope.existingSecret is required" $scope.existingSecret }}
 - name: AUTHGUARD__AUTHZ__SCOPE_DELIVERY__DIRECT_CONTEXT_HMAC_KEY
   valueFrom:
     secretKeyRef:
-      name: {{ required "authguard-middleware.adapter.existingSecret is required when AuthGuard integration is enabled" $middleware.adapter.existingSecret | quote }}
-      key: {{ $middleware.adapter.hmacKey | quote }}
+      name: {{ $secret | quote }}
+      key: {{ $scope.hmacKey | quote }}
+- name: AUTHGUARD__SDK__AUTHZ__TOKEN_PUBLIC_KEY_BASE64
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret | quote }}
+      key: {{ $scope.tokenPublicKey | quote }}
+{{- with $scope.grpcTarget }}
+- name: AUTHGUARD_GRPC_TARGET
+  value: {{ tpl . $ | quote }}
+- name: AUTHGUARD_GRPC_TLS
+  value: "true"
+- name: AUTHGUARD_GRPC_TLS_CA_FILE
+  value: /etc/flowgent/authguard-scope/ca.crt
 {{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "flowgent.authguardScopeMount" -}}
+{{- if and .Values.authguard.integration.enabled .Values.authguard.integration.scope.grpcTarget }}
+- name: authguard-scope-ca
+  mountPath: /etc/flowgent/authguard-scope
+  readOnly: true
+{{- end }}
+{{- end }}
+
+{{- define "flowgent.authguardScopeVolume" -}}
+{{- if and .Values.authguard.integration.enabled .Values.authguard.integration.scope.grpcTarget }}
+- name: authguard-scope-ca
+  secret:
+    secretName: {{ required "authguard.integration.scope.grpcCASecret is required with grpcTarget" .Values.authguard.integration.scope.grpcCASecret | quote }}
+    items:
+      - key: ca.crt
+        path: ca.crt
+{{- end }}
+{{- end }}
+
+{{- define "flowgent.authguardRouteParent" -}}
+{{- $gateway := .Values.authguard.integration.gateway -}}
+- name: {{ required "authguard.integration.gateway.name is required" $gateway.name | quote }}
+  {{- with $gateway.namespace }}
+  namespace: {{ . | quote }}
+  {{- end }}
+  sectionName: https
 {{- end }}
 
 {{/*

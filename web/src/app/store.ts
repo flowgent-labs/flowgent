@@ -11,6 +11,8 @@ interface AppState {
   locale: Locale
   namespace: string
   namespaceOrigin: NamespaceOrigin
+  authGuardEnabled: boolean
+  authGuardAccessToken: string
   authGuard: AuthGuardUiContext
   setTheme: (theme: Theme) => void
   setLocale: (locale: Locale) => void
@@ -26,6 +28,8 @@ export const useAppStore = create<AppState>()(
       locale: 'en',
       namespace: import.meta.env.VITE_DEFAULT_NAMESPACE ?? 'default',
       namespaceOrigin: 'build',
+      authGuardEnabled: false,
+      authGuardAccessToken: '',
       authGuard: defaultAuthGuardUiContext,
       setTheme: (theme) => set({ theme }),
       setLocale: (locale) => set({ locale }),

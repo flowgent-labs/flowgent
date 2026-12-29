@@ -76,6 +76,7 @@ class PgvectorRuntime:
                             "nodePort": config.PG_NODE_PORT,
                         },
                         "containerImage": PGVECTOR_IMAGE,
+                        "probeTimeoutSeconds": 5,
                     }
                 },
                 template="postgresql.yaml",
